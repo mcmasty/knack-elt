@@ -97,6 +97,8 @@ previously ended up pointing at different apps.
 - `declared_default(field)`: a boolean's default, for `_kn_field_catalog.default_value` only.
   **Never write defaults into rows**: a default is an editable setting, so changing one would give
   every blank record a new SCD2 version
+- The transformer hints every boolean as `bool`, because dlt creates no column for a field that has
+  only ever been NULL
 - Labels are deliberately not physical identifiers. This prevents label renames and collisions
   with top-level Knack user-system keys such as `account_status` from dropping data.
 - `NON_TEXT_FIELD_TYPES` drives empty-string→NULL cleaning: `number`, `currency`, `link`,
@@ -120,7 +122,8 @@ reads the warehouse.
   column yet (dlt creates a column only once a value has arrived) is omitted from the view
   rather than emitted as a reference that would fail it.
 - `variant_columns()`: when a field changes type in Knack, dlt puts later values in
-  `field_N__v_<type>`. Views COALESCE those with the base column, as text. A new variant leaves
+  `field_N__v_<type>`. Views COALESCE those with the base column: natively when all are
+  numeric (casting numbers to text breaks sums and sorting), as text otherwise. A new variant leaves
   the view's column list unchanged, so drift also checks that the stored SQL mentions each one.
 - `view_columns()`: how drift is detected — a view's **column list**, read from
   `duckdb_columns()`, never the stored SQL. DuckDB rewrites a view's definition on save
@@ -178,7 +181,9 @@ Duplicate, renamed and non-Latin labels cannot change or collide with physical t
 
 **Leftover packages.** `pipeline.run(data)` loads whatever an earlier failed run left pending and
 then returns *without extracting `data`*, exiting 0. `finish_pending_load()` clears them before
-the sync; do not remove it or move it after the data run.
+the sync; do not remove it or move it after the data run. dlt files them by pipeline name alone, so
+the function records which warehouse each run is for and refuses to load leftovers into another.
+`exclusive_run()` must wrap both: a second process would take a live run's package for a leftover.
 
 After a successful load, `reconcile_scd2_tables()` explicitly closes live rows for objects that
 reported zero records or disappeared from metadata. It is scoped to the pipeline's own

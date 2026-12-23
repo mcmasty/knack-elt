@@ -211,9 +211,11 @@ in `_kn_object_catalog` and `_kn_field_catalog`. Two views per object:
   records the warehouse exists to keep, so the history form keeps them visible under a name that
   says what they are.
 
-If a field changes type in Knack, dlt keeps the later values in a second column
-(`field_1__v_text` beside `field_1`). The views combine the two, as text, so run `refresh-views`
-again after a type change; `run-pipeline` reports when that is needed.
+A value that does not fit its column's type goes in a second column: text in a number field
+lands in `field_1__v_text`, a decimal among whole numbers in `field_1__v_double`. The views combine
+them, as a number if every column is numeric and as text otherwise. `run-pipeline` reports when a
+new one appears and `refresh-views` is needed. A value that *can* be converted is stored in the
+original type, so `00123` in a field that used to be a number arrives as `123`.
 
 The layer is views only: it never renames or restructures anything under `object_N` / `field_N`,
 it just reads from it.
@@ -256,8 +258,9 @@ something else is how one app ends up with two warehouses.
 **Once chosen, use it every run** — put it in `.env` rather than typing it. A run with the
 name and a run without it write to two different warehouses, silently splitting a record's
 SCD2 history. On local runs the CLI prints a note when it sees a warehouse under this app's
-other naming sitting beside the one it is using. A named warehouse is recognised by the app id
-recorded in its `_kn_object_catalog`, so it must have been synced once by a release that writes it.
+other naming sitting beside the one it is using. It recognises them by the
+app id in `_kn_object_catalog`; a warehouse last synced by an older release has none, so the note
+says the owner is unknown.
 
 ### Other flags
 
@@ -267,6 +270,26 @@ recorded in its `_kn_object_catalog`, so it must have been synced once by a rele
 | `--name` | Pin the warehouse/dataset names instead of deriving them from the app id (see above) |
 | `--refresh-metadata` | Re-fetch app metadata instead of reusing knack-sleuth's 24h on-disk cache |
 | `--skip-unreadable` | Log and continue past an object only when its first request returns HTTP 403. Authentication failures, rate limits, timeouts, server errors and failures after any row was yielded still abort the run. |
+| `--discard-pending` | Drop a load that an earlier run could not finish, instead of completing it first. Record versions only that load captured are lost. |
+
+### Duplicate live rows from older releases
+
+Releases up to 0.6.1 could load a record twice when Knack's pages shifted mid-read. New syncs no
+longer do that, but identical copies already in a warehouse stay. Check each table, and back up the
+warehouse before removing any:
+
+```sql
+-- records with more than one live row
+select record_id, count(*) from your_dataset.some_table
+where _dlt_valid_to is null group by record_id having count(*) > 1;
+
+-- keep one of each set of identical live copies
+delete from your_dataset.some_table
+where _dlt_valid_to is null and rowid not in (
+    select min(rowid) from your_dataset.some_table
+    where _dlt_valid_to is null group by record_id, _dlt_id
+);
+```
 
 ## Configuration
 
@@ -315,6 +338,12 @@ select
     )) as is_active
 from your_dataset.some_table
 ```
+
+> **Upgrading from 0.6.1 or earlier (breaking):** those releases wrote the default into blank rows.
+> The first sync after upgrading gives every record with a blank Yes/No field one new version, and
+> its live value becomes `NULL`; older versions keep the default. Update queries that filter on
+> Yes/No fields *before* upgrading. Going back to an older release adds another version to each of
+> those records.
 
 `where not field_1` skips the `NULL` rows, so use the `coalesce` form when blank should count as No.
 

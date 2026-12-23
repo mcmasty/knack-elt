@@ -244,13 +244,18 @@ def clean_empty_strings(row, non_text_fields):
     return row
 
 
-def get_cleaning_transformer(table_name, object_id, non_text_fields):
+def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fields=()):
     # The resource keeps its original `remap_` name: dlt records it in the schema of
     # every existing warehouse.
     @dlt.transformer(name=f"remap_{object_id}", table_name=table_name,
                      write_disposition={"disposition": "merge", "strategy": "scd2"},
                      primary_key=RECORD_KEY,
-                     columns={RECORD_KEY: {"merge_key": False}}  # to work around a possible bug in DLT
+                     columns={
+                         RECORD_KEY: {"merge_key": False},  # to work around a possible bug in DLT
+                         # dlt creates no column for a field with only NULLs, and a
+                         # Yes/No nobody has set yet must still be queryable.
+                         **{key: {"data_type": "bool"} for key in boolean_fields},
+                     }
                      )
     def clean_row(row):
         return clean_empty_strings(row, non_text_fields)
@@ -283,7 +288,10 @@ def build_knack_resources(
             extraction_status=extraction_status,
             label=obj.name,
         )
-        transformer_resource = get_cleaning_transformer(table_name, obj.key, non_text_fields)
+        transformer_resource = get_cleaning_transformer(
+            table_name, obj.key, non_text_fields,
+            boolean_fields=[field.key for field in obj.fields if field.type == "boolean"],
+        )
         resources.append(table_resource | transformer_resource)
 
     logger.info(f"Built {len(resources)} resources for {kn_app.name}")

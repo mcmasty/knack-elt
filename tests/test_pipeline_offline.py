@@ -748,6 +748,26 @@ def test_a_blank_boolean_loads_as_null(tmp_path):
     con.close()
 
 
+def test_a_boolean_nobody_has_set_still_has_a_column(tmp_path):
+    con = load(_flags_app(True), FakeClient({"object_1": [{"id": "1", "field_1": ""}]}),
+               tmp_path / "t.duckdb")
+    assert con.execute(
+        "select typeof(field_1), field_1, field_2 from fresh_app.object_1"
+    ).fetchall() == [("BOOLEAN", None, None)]
+    con.close()
+
+
+def test_a_text_field_that_becomes_a_boolean_settles_after_one_version(tmp_path):
+    """The boolean hint meets a column that already holds text."""
+    before = make_app([make_object("object_1", "Flags", [("field_1", "Active", "short_text")])])
+    for app, value, versions in ((before, "yes", 1), (_flags_app(True), True, 2),
+                                 (_flags_app(True), True, 2)):
+        con = load(app, FakeClient({"object_1": [{"id": "1", "field_1": value}]}),
+                   tmp_path / "t.duckdb")
+        assert con.execute("select count(*) from fresh_app.object_1").fetchone()[0] == versions
+        con.close()
+
+
 def test_changing_a_default_in_knack_does_not_rewrite_history(tmp_path):
     rows = [{"id": "1", "field_1": ""}, {"id": "2", "field_1": True}]
     for default in (False, True):

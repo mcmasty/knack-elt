@@ -5,6 +5,7 @@ every identifier this module emits lands in views - never in a table, a column, 
 anything a record's SCD2 history depends on.
 """
 import logging
+import re
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,8 @@ class ViewSpec:
     omitted_fields: tuple[str, ...]
     # (field key, its variant columns), only for fields that have any.
     variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # The fields among them whose columns are all numbers.
+    numeric_variants: frozenset[str] = frozenset()
 
 
 def read_catalogs(sql_client):
@@ -128,22 +131,28 @@ def read_catalogs(sql_client):
     return [(o, n) for o, n in object_rows], fields
 
 
-def physical_columns(sql_client, table_name: str) -> set[str]:
+def physical_columns(sql_client, table_name: str) -> dict[str, str]:
+    """Column name -> DuckDB type. Matches on the bare dataset name: on MotherDuck the
+    qualified name also carries the database, which `table_schema` never does."""
     rows = sql_client.execute_sql(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = %s AND table_name = %s",
-        sql_client.fully_qualified_dataset_name().strip('"'),
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_catalog = current_database() AND table_schema = %s AND table_name = %s",
+        sql_client.dataset_name,
         table_name,
     )
-    return {name for (name,) in rows}
+    return {name: data_type for name, data_type in rows}
 
 
-def variant_columns(field_key: str, present: set[str]) -> tuple[str, ...]:
+_NUMBER_TYPE = re.compile(r"(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|FLOAT|DOUBLE|DECIMAL\(.*\))$")
+
+
+def variant_columns(field_key: str, present: dict[str, str]) -> tuple[str, ...]:
     """The extra columns dlt made for values that did not fit the field's type.
 
-    When a Knack field changes from a number to text, dlt cannot retype the existing
-    column, so later values land in `field_1__v_text` and `field_1` stays NULL. A view
-    that reads only `field_1` shows those records as blank.
+    dlt cannot retype an existing column. After a number field becomes text, values that
+    are not numbers land in `field_1__v_text` and `field_1` stays NULL; a 1.5 in a column
+    of whole numbers lands in `field_1__v_double`. A view that reads only `field_1` shows
+    those records as blank.
     """
     prefix = f"{field_key}__v_"
     return tuple(sorted(name for name in present if name.startswith(prefix)))
@@ -184,6 +193,10 @@ def build_view_specs(sql_client, objects, fields_by_object):
             + [(name, "a reserved passthrough column") for name in PASSTHROUGH_COLUMNS]
         )
 
+        variants = tuple(
+            (field_key, found) for field_key, _ in columns
+            if (found := variant_columns(field_key, present))
+        )
         base = view_names[object_key]
         specs.append(ViewSpec(
             object_key=object_key,
@@ -192,9 +205,10 @@ def build_view_specs(sql_client, objects, fields_by_object):
             history_name=base + HISTORY_SUFFIX,
             columns=columns,
             omitted_fields=omitted,
-            variants=tuple(
-                (field_key, found) for field_key, _ in columns
-                if (found := variant_columns(field_key, present))
+            variants=variants,
+            numeric_variants=frozenset(
+                field_key for field_key, found in variants
+                if all(_NUMBER_TYPE.match(present[name]) for name in (field_key, *found))
             ),
         ))
 
@@ -215,16 +229,18 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _column_expression(column: str, variants: tuple[str, ...]) -> str:
+def _column_expression(column: str, variants: tuple[str, ...], numeric: bool) -> str:
     """A field's value, wherever dlt stored it. A row fills at most one of the columns.
 
-    The columns differ in type by definition, so text is the only common form. Fields
-    without variants keep their native type.
+    Numbers stay numbers: DuckDB widens them to a common type, and text would break sums
+    and sort 9 above 10. Any other mix has only text in common.
     """
     if not variants:
         return _quote(column)
-    parts = ", ".join(f"CAST({_quote(name)} AS VARCHAR)" for name in (column, *variants))
-    return f"COALESCE({parts})"
+    parts = [_quote(name) for name in (column, *variants)]
+    if not numeric:
+        parts = [f"CAST({part} AS VARCHAR)" for part in parts]
+    return f"COALESCE({', '.join(parts)})"
 
 
 def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
@@ -237,7 +253,7 @@ def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
     pairs = [(_quote("record_id"), "record_id")]
     variants = dict(spec.variants)
     pairs += [
-        (_column_expression(column, variants.get(column, ())), alias)
+        (_column_expression(column, variants.get(column, ()), column in spec.numeric_variants), alias)
         for column, alias in spec.columns
     ]
     if history:
