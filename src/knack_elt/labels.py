@@ -5,6 +5,7 @@ every identifier this module emits lands in views - never in a table, a column, 
 anything a record's SCD2 history depends on.
 """
 import logging
+import re
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,10 @@ class ViewSpec:
     history_name: str
     columns: tuple[tuple[str, str], ...]
     omitted_fields: tuple[str, ...]
+    # (field key, its variant columns), only for fields that have any.
+    variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # The fields among them whose columns are all numbers.
+    numeric_variants: frozenset[str] = frozenset()
 
 
 def read_catalogs(sql_client):
@@ -126,14 +131,31 @@ def read_catalogs(sql_client):
     return [(o, n) for o, n in object_rows], fields
 
 
-def physical_columns(sql_client, table_name: str) -> set[str]:
+def physical_columns(sql_client, table_name: str) -> dict[str, str]:
+    """Column name -> DuckDB type. Matches on the bare dataset name: on MotherDuck the
+    qualified name also carries the database, which `table_schema` never does."""
     rows = sql_client.execute_sql(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = %s AND table_name = %s",
-        sql_client.fully_qualified_dataset_name().strip('"'),
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_catalog = current_database() AND table_schema = %s AND table_name = %s",
+        sql_client.dataset_name,
         table_name,
     )
-    return {name for (name,) in rows}
+    return {name: data_type for name, data_type in rows}
+
+
+_NUMBER_TYPE = re.compile(r"(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|FLOAT|DOUBLE|DECIMAL\(.*\))$")
+
+
+def variant_columns(field_key: str, present: dict[str, str]) -> tuple[str, ...]:
+    """The extra columns dlt made for values that did not fit the field's type.
+
+    dlt cannot retype an existing column. After a number field becomes text, values that
+    are not numbers land in `field_1__v_text` and `field_1` stays NULL; a 1.5 in a column
+    of whole numbers lands in `field_1__v_double`. A view that reads only `field_1` shows
+    those records as blank.
+    """
+    prefix = f"{field_key}__v_"
+    return tuple(sorted(name for name in present if name.startswith(prefix)))
 
 
 def build_view_specs(sql_client, objects, fields_by_object):
@@ -171,6 +193,10 @@ def build_view_specs(sql_client, objects, fields_by_object):
             + [(name, "a reserved passthrough column") for name in PASSTHROUGH_COLUMNS]
         )
 
+        variants = tuple(
+            (field_key, found) for field_key, _ in columns
+            if (found := variant_columns(field_key, present))
+        )
         base = view_names[object_key]
         specs.append(ViewSpec(
             object_key=object_key,
@@ -179,6 +205,11 @@ def build_view_specs(sql_client, objects, fields_by_object):
             history_name=base + HISTORY_SUFFIX,
             columns=columns,
             omitted_fields=omitted,
+            variants=variants,
+            numeric_variants=frozenset(
+                field_key for field_key, found in variants
+                if all(_NUMBER_TYPE.match(present[name]) for name in (field_key, *found))
+            ),
         ))
 
     assert_globally_unique(
@@ -198,6 +229,20 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _column_expression(column: str, variants: tuple[str, ...], numeric: bool) -> str:
+    """A field's value, wherever dlt stored it. A row fills at most one of the columns.
+
+    Numbers stay numbers: DuckDB widens them to a common type, and text would break sums
+    and sort 9 above 10. Any other mix has only text in common.
+    """
+    if not variants:
+        return _quote(column)
+    parts = [_quote(name) for name in (column, *variants)]
+    if not numeric:
+        parts = [f"CAST({part} AS VARCHAR)" for part in parts]
+    return f"COALESCE({', '.join(parts)})"
+
+
 def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
     """(expression, output column name) for every column a view emits, in order.
 
@@ -206,7 +251,11 @@ def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
     Two hand-maintained copies is how "already up to date" starts lying.
     """
     pairs = [(_quote("record_id"), "record_id")]
-    pairs += [(_quote(column), alias) for column, alias in spec.columns]
+    variants = dict(spec.variants)
+    pairs += [
+        (_column_expression(column, variants.get(column, ()), column in spec.numeric_variants), alias)
+        for column, alias in spec.columns
+    ]
     if history:
         pairs += [
             (_quote("_dlt_valid_from"), "valid_from"),
@@ -261,6 +310,17 @@ class LabelViewPlan:
 
     def drops_everything(self) -> bool:
         return bool(self.dropped) and not self.specs
+
+
+def _view_definitions(sql_client, labels_schema: str) -> dict[str, str]:
+    """View name -> DuckDB's stored SQL. Only good for asking whether a column is read;
+    see `view_columns` for why it cannot be compared with generated SQL."""
+    rows = sql_client.execute_sql(
+        "SELECT view_name, sql FROM duckdb_views() "
+        "WHERE database_name = current_database() AND schema_name = %s",
+        labels_schema,
+    ) or []
+    return {name: sql for name, sql in rows}
 
 
 def _existing_views(sql_client, labels_schema):
@@ -326,6 +386,7 @@ def plan_label_views(pipeline) -> LabelViewPlan:
         specs, skipped = build_view_specs(sql_client, objects, fields)
         existing = _existing_views(sql_client, labels_schema)
         existing_columns = view_columns(sql_client, labels_schema)
+        definitions = _view_definitions(sql_client, labels_schema)
 
     target, targeted_spec = {}, {}
     for spec in specs:
@@ -359,6 +420,14 @@ def plan_label_views(pipeline) -> LabelViewPlan:
                     # them cannot collide, but `Name` -> `NAME` is a real edit a
                     # builder made and an analyst will see.
                     changed.append((name, _column_change_reason(have, want)))
+                else:
+                    # A new variant column leaves the view's column list unchanged.
+                    unread = [
+                        column for _, found in spec.variants for column in found
+                        if column not in definitions.get(name, "")
+                    ]
+                    if unread:
+                        changed.append((name, f"does not read {', '.join(unread)} yet"))
             continue
 
         previous = [

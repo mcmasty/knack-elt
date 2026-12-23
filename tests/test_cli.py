@@ -55,6 +55,7 @@ def blank_settings(monkeypatch):
     monkeypatch.setattr(settings, "knack_app_id", "", raising=False)
     monkeypatch.setattr(settings, "knack_api_key", "", raising=False)
     monkeypatch.setattr(settings, "motherduck_api_key", "", raising=False)
+    monkeypatch.setattr(settings, "warehouse_name", "", raising=False)
 
 
 def test_version_flag_reports_the_package_version():
@@ -481,7 +482,14 @@ def test_refresh_views_accepts_the_same_name(tmp_path):
                                  "--name", "avondale",
                                  "--db-path", str(tmp_path / "none.duckdb"), "--yes"])
     assert result.exit_code == 1
-    assert "No label catalogs" in result.output
+    assert "no warehouse at" in result.output
+
+
+def test_refresh_views_does_not_create_a_warehouse_at_a_mistyped_path(tmp_path):
+    typo = tmp_path / "nowhere" / "typo.duckdb"
+    result = runner.invoke(cli, ["refresh-views", "--app-id", "a", "--db-path", str(typo)])
+    assert result.exit_code == 1
+    assert not typo.parent.exists()
 
 
 def test_mixed_usage_warns_when_the_derived_warehouse_also_exists(tmp_path, monkeypatch):
@@ -498,15 +506,172 @@ def test_mixed_usage_warns_when_the_derived_warehouse_also_exists(tmp_path, monk
     warning = warn_on_sibling_warehouse("some-app-id", "avondale", base)
     assert warning is not None and derived in warning
 
-    (base / "knack_avondale_data.duckdb").touch()
+    with duckdb.connect(str(base / "knack_avondale_data.duckdb")) as con:
+        con.execute("create schema avondale")
+        con.execute("create table avondale._kn_object_catalog as select 'some-app-id' as app_id")
     warning = warn_on_sibling_warehouse("some-app-id", None, base)
     assert warning is not None and "avondale" in warning
+    # The directory is shared: another app's named warehouse is not this app's problem.
+    assert warn_on_sibling_warehouse("other-app-id", None, base) is None
 
 
-def test_no_warning_when_only_one_warehouse_exists(tmp_path):
+def test_named_warehouse_of_unknown_origin_still_warns(tmp_path):
+    """Dropping --name right after an upgrade, before the catalog has an app id, is when
+    history would split unnoticed. A file with no catalog at all is not a warehouse."""
     from knack_elt.cli import warn_on_sibling_warehouse
 
-    base = tmp_path / "knack-elt"
-    base.mkdir(parents=True)
-    (base / "knack_avondale_data.duckdb").touch()
-    assert warn_on_sibling_warehouse("some-app-id", "avondale", base) is None
+    with duckdb.connect(str(tmp_path / "knack_empty_data.duckdb")):
+        pass
+    assert warn_on_sibling_warehouse("some-app-id", None, tmp_path) is None
+
+    with duckdb.connect(str(tmp_path / "knack_older_data.duckdb")) as con:
+        con.execute("create schema older")
+        con.execute("create table older._kn_object_catalog (object_id varchar)")
+    warning = warn_on_sibling_warehouse("some-app-id", None, tmp_path)
+    assert "knack_older_data" in warning and "does not say which app" in warning
+
+
+def _run_pipeline(monkeypatch, db_path, app_id, rows, *args, field_type="short_text"):
+    """A real `run-pipeline` against synthetic metadata and records."""
+    from types import SimpleNamespace
+
+    from test_pipeline_offline import FakeClient, make_app, make_object
+
+    import knack_elt.cli as cli_module
+
+    app = make_app([make_object("object_1", "Customers", [("field_1", "Name", field_type)])])
+    monkeypatch.setattr(cli_module, "load_app_metadata",
+                        lambda app_id, refresh=False: SimpleNamespace(application=app))
+    monkeypatch.setattr(cli_module, "create_rest_client",
+                        lambda app_id, api_key: FakeClient({"object_1": rows}))
+    return runner.invoke(cli, ["run-pipeline", "--app-id", app_id, "--api-key", "k",
+                               "--db-path", str(db_path), *args])
+
+
+def _leave_a_load_unfinished(db_path, app_id, field_1):
+    """What a sync that died between extract and load leaves in dlt's working folder."""
+    from test_pipeline_offline import FakeClient, make_app, make_object
+
+    import knack_elt.cli as cli_module
+    from knack_elt.knack_dlt import build_knack_resources
+
+    identifier = cli_module.stable_app_identifier(app_id)
+    pipeline = dlt.pipeline(f"knack_{identifier}_pipeline", dataset_name=identifier,
+                            destination=dlt.destinations.duckdb(str(db_path)))
+    app = make_app([make_object("object_1", "Customers", [("field_1", "Name", "short_text")])])
+    pipeline.extract(build_knack_resources(
+        app, FakeClient({"object_1": [{"id": "1", "field_1": field_1}]})
+    ))
+    pipeline.normalize()
+    assert pipeline.has_pending_data
+
+
+def _versions(db_path, app_id):
+    import knack_elt.cli as cli_module
+
+    with duckdb.connect(str(db_path)) as con:
+        return [value for (value,) in con.execute(
+            f'select field_1 from "{cli_module.stable_app_identifier(app_id)}".object_1 '
+            f"order by _dlt_valid_from"
+        ).fetchall()]
+
+
+def test_a_leftover_load_does_not_swallow_the_next_sync(tmp_path, monkeypatch):
+    """dlt's run() loads leftovers and ignores the data it was given. Left alone, one
+    failed load makes the next sync exit 0 having synced nothing new."""
+    db_path, app_id = tmp_path / "w.duckdb", "cli-pending-1"
+    assert _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "a"}]).exit_code == 0
+    _leave_a_load_unfinished(db_path, app_id, "b")
+
+    result = _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "c"}])
+    assert result.exit_code == 0, result.output
+    assert "did not finish loading" in result.output
+    assert _versions(db_path, app_id) == ["a", "b", "c"]
+
+
+def test_a_leftover_load_is_never_loaded_into_another_warehouse(tmp_path, monkeypatch):
+    """dlt files leftovers under the pipeline name, which --db-path does not change."""
+    one, two, app_id = tmp_path / "one.duckdb", tmp_path / "two.duckdb", "cli-pending-2"
+    _run_pipeline(monkeypatch, two, app_id, [{"id": "1", "field_1": "two"}])
+    _run_pipeline(monkeypatch, one, app_id, [{"id": "1", "field_1": "one"}])
+    _leave_a_load_unfinished(one, app_id, "for one")
+
+    refused = _run_pipeline(monkeypatch, two, app_id, [{"id": "1", "field_1": "two"}])
+    assert refused.exit_code == 1
+    assert "--discard-pending" in refused.output
+    assert _versions(two, app_id) == ["two"]
+
+    discarded = _run_pipeline(monkeypatch, two, app_id, [{"id": "1", "field_1": "new"}],
+                              "--discard-pending")
+    assert discarded.exit_code == 0, discarded.output
+    assert _versions(two, app_id) == ["two", "new"]
+
+
+def test_a_leftover_load_that_fails_again_stops_the_sync(tmp_path, capsys):
+    from knack_elt.cli import finish_pending_load
+
+    class Stuck:
+        has_pending_data, pipeline_name, pipelines_dir = True, "stuck", str(tmp_path)
+
+        def run(self):
+            raise RuntimeError("still broken")
+
+    with pytest.raises(RuntimeError, match="still broken"):
+        finish_pending_load(Stuck(), "/w.duckdb")
+    assert "--discard-pending" in capsys.readouterr().out
+
+
+def test_two_syncs_of_one_app_cannot_overlap(tmp_path, monkeypatch):
+    """The second would take the first one's package for a leftover."""
+    import knack_elt.cli as cli_module
+
+    db_path, app_id = tmp_path / "w.duckdb", "cli-lock-1"
+    identifier = cli_module.stable_app_identifier(app_id)
+    running = dlt.pipeline(f"knack_{identifier}_pipeline", dataset_name=identifier,
+                           destination=dlt.destinations.duckdb(str(db_path)))
+    rows = [{"id": "1", "field_1": "a"}]
+    with cli_module.exclusive_run(running):
+        blocked = _run_pipeline(monkeypatch, db_path, app_id, rows)
+    assert blocked.exit_code == 1
+    assert "already running" in " ".join(blocked.output.split())
+    assert _run_pipeline(monkeypatch, db_path, app_id, rows).exit_code == 0
+
+
+def test_mixed_whole_and_decimal_numbers_stay_numbers_in_the_views(tmp_path, monkeypatch):
+    """One 10.5 in a column of whole numbers makes a variant. As text, 9 sorts above it."""
+    import knack_elt.cli as cli_module
+
+    db_path, app_id = tmp_path / "w.duckdb", "cli-variant-2"
+    for rows in ([{"id": "1", "field_1": 9}],
+                 [{"id": "1", "field_1": 9}, {"id": "2", "field_1": 10.5}]):
+        _run_pipeline(monkeypatch, db_path, app_id, rows, field_type="number")
+    result = runner.invoke(cli, ["refresh-views", "--app-id", app_id,
+                                 "--db-path", str(db_path), "--yes"])
+    assert result.exit_code == 0, result.output
+    schema = f"{cli_module.stable_app_identifier(app_id)}_labels"
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(
+            f'select max("Name"), sum("Name") from "{schema}"."Customers"'
+        ).fetchone() == (10.5, 19.5)
+
+
+def test_a_field_type_change_stays_visible_in_the_label_views(tmp_path, monkeypatch):
+    """dlt puts the new type in `field_1__v_text`. The view must read it, and one built
+    before the change must count as drift although its column names are the same."""
+    db_path, app_id = tmp_path / "w.duckdb", "cli-variant-1"
+    refresh = ["refresh-views", "--app-id", app_id, "--db-path", str(db_path), "--yes"]
+
+    _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": 5}], field_type="number")
+    assert runner.invoke(cli, refresh).exit_code == 0
+
+    synced = _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "five"}])
+    assert "Label drift" in synced.output
+    assert "Rebuilt 2 views" in runner.invoke(cli, refresh).output
+    assert "Already up to date" in runner.invoke(cli, refresh).output
+
+    import knack_elt.cli as cli_module
+    schema = f"{cli_module.stable_app_identifier(app_id)}_labels"
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(f'select "Name" from "{schema}"."Customers"').fetchall() == [("five",)]
+        assert con.execute(f'select "Name" from "{schema}"."Customers_history" '
+                           f"order by valid_from").fetchall() == [("5",), ("five",)]

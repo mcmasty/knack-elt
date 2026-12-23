@@ -137,8 +137,13 @@ def create_rest_client(app_id: str, api_key: str) -> RESTClient:
 
 
 def get_knack_table_data(
-    table_name, object_id, client, skip_unreadable=False, extraction_status=None
+    table_name, object_id, client, skip_unreadable=False, extraction_status=None, label=None
 ):
+    # `table_name` is the object key, so messages need the label to mean anything.
+    # It is never stamped on a row: labels are editable, and a changed row value would
+    # give every record in the table a new SCD2 version.
+    described = f"{label or table_name} ({object_id})"
+
     @dlt.resource(name=f"table_{object_id}",
                   write_disposition={"disposition": "merge", "strategy": "scd2"},
                   primary_key=RECORD_KEY,
@@ -149,14 +154,18 @@ def get_knack_table_data(
         if extraction_status is not None:
             status = extraction_status.setdefault(object_id, {})
             status.update(completed=False, skipped=False, yielded=0, totals=[])
-        logger.info(f"Processing table: {table_name} ({object_id})")
+        logger.info(f"Processing table: {described}")
         kn_params = {'rows_per_page': 1000, 'format': 'raw'}
         url = f"/objects/{object_id}/records"
-        yielded = 0
         totals = []
+        # Ids, not a row counter. Knack pages by number, so records shifting mid-read
+        # can put one on two pages. The SCD2 merge does not dedupe within a batch - a
+        # repeat becomes a second live row - and counting it would hide a record that
+        # was missed.
+        seen_ids = set()
         try:
             for page in client.paginate(url, params=kn_params):
-                logger.debug(f"Fetched {len(page)} records from {table_name}")
+                logger.debug(f"Fetched {len(page)} records from {described}")
                 reported = _reported_total(page)
                 if reported is not None:
                     totals.append(reported)
@@ -165,10 +174,15 @@ def get_knack_table_data(
                 for row in page:
                     if row.get('id') is None:
                         raise MalformedRecord(
-                            f"{table_name} ({object_id}): a record arrived without an "
+                            f"{described}: a record arrived without an "
                             f"id; its fields were {sorted(row)}. Loading the rest would "
                             f"hand dlt a short batch as though it were complete."
                         )
+                    if row['id'] in seen_ids:
+                        logger.info(f"{described}: record {row['id']} was read twice; keeping the first copy")
+                        continue
+                    seen_ids.add(row['id'])
+
                     # Rename before anything else so the merge key is set even if a
                     # user-defined field also wants the "id" column. This mutates the
                     # row in place; each page is freshly deserialized JSON, so nothing
@@ -177,9 +191,8 @@ def get_knack_table_data(
                     row[LINEAGE_TABLE_NAME] = table_name
                     row[LINEAGE_OBJECT_ID] = object_id
 
-                    yielded += 1
                     if status is not None:
-                        status["yielded"] = yielded
+                        status["yielded"] = len(seen_ids)
                     yield row
 
             # Knack pages by number, not by cursor, so a record inserted or deleted
@@ -188,18 +201,19 @@ def get_knack_table_data(
             # present for the whole run should have been on some page. Both endpoints
             # are used because the count itself moves - the lower one is the number we
             # can be sure was there throughout.
+            yielded = len(seen_ids)
             if totals:
                 floor = min(totals[0], totals[-1])
                 if yielded < floor:
                     raise RecordCountShortfall(
-                        f"{table_name} ({object_id}): fetched {yielded} records but Knack "
+                        f"{described}: fetched {yielded} distinct records but Knack "
                         f"reported at least {floor} throughout "
                         f"(first page said {totals[0]}, last said {totals[-1]}). "
                         f"Records shifted across a page boundary mid-extraction; "
                         f"loading this batch would retire the missing rows as deleted."
                     )
             logger.info(
-                f"{table_name}: {yielded} records"
+                f"{described}: {yielded} records"
                 + (f" (Knack reported {totals[-1]})" if totals else "")
             )
             if status is not None:
@@ -209,12 +223,12 @@ def get_knack_table_data(
             # successful partial extraction, and the SCD2 merge would retire every
             # row missing from that partial batch. Only a zero-yield failure is safe
             # to skip.
-            if skip_unreadable and yielded == 0 and _is_forbidden_error(e):
+            if skip_unreadable and not seen_ids and _is_forbidden_error(e):
                 if status is not None:
                     status.update(skipped=True, error=str(e))
-                logger.error(f"Skipping unreadable object {table_name} ({object_id}): {e}")
+                logger.error(f"Skipping unreadable object {described}: {e}")
                 return
-            logger.error(f"Error fetching data for table {table_name}: {e}")
+            logger.error(f"Error fetching data for {described}: {e}")
             raise
 
     return table_data()
@@ -285,6 +299,7 @@ def build_knack_resources(
             client,
             skip_unreadable=skip_unreadable,
             extraction_status=extraction_status,
+            label=obj.name,
         )
         transformer_resource = get_remap_transformer(
             table_name, obj.key, field_mappings, numeric_fields, default_values

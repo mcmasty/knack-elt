@@ -118,8 +118,22 @@ class FakeSqlClient:
     def make_qualified_table_name(self, name):
         return f'"{self.dataset}".' + self.escape_column_name(name)
 
+    @property
+    def dataset_name(self):
+        return self.dataset
+
     def fully_qualified_dataset_name(self):
         return f'"{self.dataset}"'
+
+
+class FakeMotherDuckClient(FakeSqlClient):
+    """MotherDuck puts the database in every qualified name; plain DuckDB does not."""
+
+    def make_qualified_table_name(self, name):
+        return f'"w".{super().make_qualified_table_name(name)}'
+
+    def fully_qualified_dataset_name(self):
+        return f'"w"."{self.dataset}"'
 
 
 def _warehouse(tmp_path, objects, fields, tables):
@@ -191,6 +205,18 @@ def test_an_object_with_no_physical_table_is_skipped(tmp_path):
     specs, skipped = build_view_specs(client, objects, fields)
     assert [s.object_key for s in specs] == ["object_1"]
     assert skipped == [("object_2", "no physical table")]
+    con.close()
+
+
+def test_tables_are_found_when_the_qualified_name_carries_a_database(tmp_path):
+    """On MotherDuck every object used to look as if it had no table, so no view was built."""
+    con, _ = _warehouse(
+        tmp_path, [("object_1", "Customers")],
+        [("object_1", "field_1", "Name")], {"object_1": ["field_1"]},
+    )
+    client = FakeMotherDuckClient(con, "ds")
+    specs, skipped = build_view_specs(client, *read_catalogs(client))
+    assert [s.object_key for s in specs] == ["object_1"] and skipped == []
     con.close()
 
 

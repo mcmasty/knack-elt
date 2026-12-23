@@ -116,6 +116,10 @@ reads the warehouse.
   `CREATE OR REPLACE VIEW` per object per {live, history} pair. A catalog field with no physical
   column yet (dlt creates a column only once a value has arrived) is omitted from the view
   rather than emitted as a reference that would fail it.
+- `variant_columns()`: when a field changes type in Knack, dlt puts later values in
+  `field_N__v_<type>`. Views COALESCE those with the base column: natively when all are
+  numeric (casting numbers to text breaks sums and sorting), as text otherwise. A new variant leaves
+  the view's column list unchanged, so drift also checks that the stored SQL mentions each one.
 - `view_columns()`: how drift is detected — a view's **column list**, read from
   `duckdb_columns()`, never the stored SQL. DuckDB rewrites a view's definition on save
   (`CREATE OR REPLACE` dropped, identifiers unquoted where possible, `WHERE` parenthesized), so
@@ -172,6 +176,12 @@ Duplicate, renamed and non-Latin labels cannot change or collide with physical t
    batch — silent history corruption. `--skip-unreadable` only swallows an HTTP 403 before any
    row is yielded; authentication, rate-limit, network, server and mid-stream failures re-raise.
 
+**Leftover packages.** `pipeline.run(data)` loads whatever an earlier failed run left pending and
+then returns *without extracting `data`*, exiting 0. `finish_pending_load()` clears them before
+the sync; do not remove it or move it after the data run. dlt files them by pipeline name alone, so
+the function records which warehouse each run is for and refuses to load leftovers into another.
+`exclusive_run()` must wrap both: a second process would take a live run's package for a leftover.
+
 After a successful load, `reconcile_scd2_tables()` explicitly closes live rows for objects that
 reported zero records or disappeared from metadata. It is scoped to the pipeline's own
 dataset; label-named tables from older releases live in another database entirely and are
@@ -182,7 +192,8 @@ Known source limitation, documented in the README:
   shifts page boundaries and can be missed from that batch. **Detected, not prevented**: each page
   envelope carries `total_records`, and `get_knack_table_data` raises `RecordCountShortfall` when
   fewer records arrive than Knack reported throughout, which aborts before the merge can retire
-  them. The comparison floor is `min(first_total, last_total)` — the count moves under us, and the
+  them. The count is of **distinct ids**, and repeats are skipped: dlt's SCD2 merge does not
+  dedupe within a batch (a repeat becomes a second live row), and counting one would hide a miss. The comparison floor is `min(first_total, last_total)` — the count moves under us, and the
   lower endpoint is what we can be sure was present the whole time. This is best-effort: equal-count
   churn can evade the check, so production runs should target quiet source periods.
   `--skip-unreadable` explicitly
@@ -194,7 +205,7 @@ Known source limitation, documented in the README:
   have exactly one of). It closes only *half* the window and costs too much for that:
   - **Insertions**: closed. New records get higher ObjectIds, so with `asc` they append past the
     read cursor and already-read pages never shift. (`desc` is also safe — new rows land on page 1
-    and records slide *forward*, producing duplicate reads the merge dedupes on `record_id` — but
+    and records slide *forward*, producing duplicate reads, which the resource skips — but
     it re-reads rows for nothing, so `asc` is the better of the two.)
   - **Deletions**: NOT closed, in either direction. A record deleted before the cursor pulls
     everything after it back one slot, so a row at the top of page N+1 slides to the bottom of
