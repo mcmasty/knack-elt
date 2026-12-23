@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     knack_app_id: str = Field(default='', alias='KNACK_APP_ID')
     knack_api_key: str = Field(default='', alias='KNACK_API_KEY')
     warehouse_name: str = Field(default='', alias='KNACK_WAREHOUSE_NAME')
+    exclude_fields: str = Field(default='', alias='KNACK_EXCLUDE_FIELDS')
 
     model_config = SettingsConfigDict(
         env_file='.env',

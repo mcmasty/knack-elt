@@ -76,7 +76,7 @@ previously ended up pointing at different apps.
 ### Key Components
 
 **knack_dlt.py** — generic pipeline building blocks
-- `build_knack_resources(kn_app, client, skip_unreadable=False, extraction_status=None)`:
+- `build_knack_resources(kn_app, client, skip_unreadable=False, extraction_status=None, exclude_fields=frozenset())`:
   `@dlt.source(max_table_nesting=0)`
   yielding one `resource | transformer` pair per Knack object
 - `get_knack_table_data()`: dlt resource factory; resource named `table_{object_key}`
