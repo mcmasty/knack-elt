@@ -17,7 +17,7 @@ from knack_elt.knack_dlt import (
     build_knack_resources,
     reconcile_scd2_tables,
 )
-from knack_elt.mapping import field_cleaning_rules
+from knack_elt.mapping import non_text_field_keys
 
 
 def make_object(key, name, fields, singular=None):
@@ -129,10 +129,9 @@ def load(app, client, db_path, **kwargs):
     return duckdb.connect(str(db_path))
 
 
-def test_numeric_fields_are_registered_by_knack_key(collision_app):
-    numeric_fields, _ = field_cleaning_rules(collision_app)
+def test_non_text_fields_are_registered_by_knack_key(collision_app):
     # The behavioural check (empty equation -> NULL) is in the load test.
-    assert numeric_fields == {"field_1", "field_2", "field_3", "field_9"}
+    assert non_text_field_keys(collision_app) == {"field_1", "field_2", "field_3", "field_9"}
 
 
 def test_records_survive_cleaning(collision_app, tmp_path):
@@ -729,40 +728,40 @@ def test_rows_without_lineage_are_left_live(tmp_path):
     con.close()
 
 
-def test_boolean_default_declared_in_knack_lands_in_duckdb(tmp_path):
-    """A boolean a user never touched comes back as '' in format=raw. The declared
-    default is what the Knack UI shows for it, so that is what the warehouse holds."""
-    app = make_app([make_object("object_1", "Flags", [
-        ("field_1", "Active", "boolean", {"default": True, "format": "yes_no"}),
+def _flags_app(default):
+    return make_app([make_object("object_1", "Flags", [
+        ("field_1", "Active", "boolean", {"default": default, "format": "yes_no"}),
+        ("field_2", "Unformatted", "boolean"),
     ])])
-    _, defaults = field_cleaning_rules(app)
-    assert defaults == {"field_1": True}, defaults
 
-    con = load(app, FakeClient({"object_1": [
-        {"id": "1", "field_1": ""},      # never set by a user
-        {"id": "2", "field_1": False},   # explicitly off - the default must not win
+
+def test_a_blank_boolean_loads_as_null(tmp_path):
+    """A boolean nobody has set comes back as '' in format=raw. NULL keeps "never set"
+    apart from "set to the default", and keeps the column boolean."""
+    con = load(_flags_app(True), FakeClient({"object_1": [
+        {"id": "1", "field_1": "", "field_2": ""},
+        {"id": "2", "field_1": False, "field_2": True},
     ]}), tmp_path / "t.duckdb")
     assert con.execute(
-        "select record_id, field_1 from fresh_app.object_1 order by record_id"
-    ).fetchall() == [("1", True), ("2", False)]
+        "select record_id, field_1, field_2 from fresh_app.object_1 order by record_id"
+    ).fetchall() == [("1", None, None), ("2", False, True)]
     con.close()
 
 
-def test_default_is_not_invented_for_a_field_absent_from_the_payload(tmp_path):
-    """Knack omits keys it has no value for on some field types. The pipeline fills a
-    default only where the field is present and empty - it does not fabricate rows."""
-    app = make_app([make_object("object_1", "Flags", [
-        ("field_1", "Active", "boolean", {"default": True, "format": "yes_no"}),
-        ("field_2", "Name", "short_text"),
-    ])])
-    con = load(app, FakeClient({"object_1": [{"id": "1", "field_2": "x"}]}),
-               tmp_path / "t.duckdb")
-    columns = [r[0] for r in con.execute(
-        "select column_name from information_schema.columns "
-        "where table_schema='fresh_app' and table_name='object_1'"
-    ).fetchall()]
-    assert "field_1" not in columns, columns
-    con.close()
+def test_changing_a_default_in_knack_does_not_rewrite_history(tmp_path):
+    rows = [{"id": "1", "field_1": ""}, {"id": "2", "field_1": True}]
+    for default in (False, True):
+        con = load(_flags_app(default), FakeClient({"object_1": [dict(r) for r in rows]}),
+                   tmp_path / "t.duckdb")
+        assert con.execute("select count(*) from fresh_app.object_1").fetchone()[0] == 2
+        con.close()
+
+
+def test_the_field_catalog_records_declared_defaults():
+    from knack_elt.cli import schema_catalog_rows
+
+    _, fields = schema_catalog_rows(_flags_app(True), "a")
+    assert [f["default_value"] for f in fields] == [True, None]
 
 
 def test_system_and_user_field_names_do_not_collide(tmp_path):

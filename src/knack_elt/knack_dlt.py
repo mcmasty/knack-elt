@@ -13,7 +13,7 @@ from dlt.sources.helpers.rest_client.auth import APIKeyAuth
 from dlt.sources.helpers.rest_client.paginators import PageNumberPaginator
 from knack_sleuth import Application
 
-from .mapping import field_cleaning_rules
+from .mapping import non_text_field_keys
 
 logger = logging.getLogger(__name__)
 
@@ -231,28 +231,20 @@ def get_knack_table_data(
     return table_data()
 
 
-def clean_empty_strings(row, numeric_fields):
-    """Empty string -> None for numeric-ish fields, so the column does not type as text.
+def clean_empty_strings(row, non_text_fields):
+    """Empty string -> None for non-text fields, so the column does not type as text.
 
     Iterating the row and
     testing membership keeps this O(row) rather than a scan of every field in the app,
     per row.
     """
     for key, value in row.items():
-        if value == "" and key in numeric_fields:
+        if value == "" and key in non_text_fields:
             row[key] = None
     return row
 
 
-def assign_default_values(row, default_values):
-    """Assign default values to fields that are None."""
-    for fk in row:
-        if fk in default_values and (row[fk] is None or row[fk] == ""):
-            row[fk] = default_values[fk]
-    return row
-
-
-def get_cleaning_transformer(table_name, object_id, numeric_fields, default_values):
+def get_cleaning_transformer(table_name, object_id, non_text_fields):
     # The resource keeps its original `remap_` name: dlt records it in the schema of
     # every existing warehouse.
     @dlt.transformer(name=f"remap_{object_id}", table_name=table_name,
@@ -261,7 +253,7 @@ def get_cleaning_transformer(table_name, object_id, numeric_fields, default_valu
                      columns={RECORD_KEY: {"merge_key": False}}  # to work around a possible bug in DLT
                      )
     def clean_row(row):
-        return assign_default_values(clean_empty_strings(row, numeric_fields), default_values)
+        return clean_empty_strings(row, non_text_fields)
 
     return clean_row
 
@@ -275,7 +267,7 @@ def build_knack_resources(
 ):
     """One resource+transformer pair per Knack object, chained with the pipe operator."""
     resources = []
-    numeric_fields, default_values = field_cleaning_rules(kn_app)
+    non_text_fields = non_text_field_keys(kn_app)
 
     # Resource and destination names both key off obj.key. Human labels are mutable
     # metadata and cannot safely identify a physical SCD2 table.
@@ -291,9 +283,7 @@ def build_knack_resources(
             extraction_status=extraction_status,
             label=obj.name,
         )
-        transformer_resource = get_cleaning_transformer(
-            table_name, obj.key, numeric_fields, default_values
-        )
+        transformer_resource = get_cleaning_transformer(table_name, obj.key, non_text_fields)
         resources.append(table_resource | transformer_resource)
 
     logger.info(f"Built {len(resources)} resources for {kn_app.name}")

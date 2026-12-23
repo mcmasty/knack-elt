@@ -189,10 +189,9 @@ flowchart TB
     subgraph mapping["Schema pass — mapping.py"]
         direction TB
         meta["Knack app metadata<br/>GET /applications/{app_id}<br/>via knack-sleuth"]
-        cam["field_cleaning_rules()"]
+        cam["non_text_field_keys()"]
         meta --> cam
-        cam --> nf["numeric_fields<br/>number · currency · link · date_time<br/>auto_increment · count · sum · min · max<br/>average · equation · rating"]
-        cam --> dv["default_values<br/>boolean field defaults"]
+        cam --> nf["non_text_fields<br/>number · currency · link · date_time<br/>auto_increment · count · sum · min · max<br/>average · equation · rating · boolean"]
     end
 
     meta --> loop
@@ -213,9 +212,7 @@ flowchart TB
 
         subgraph transformer["dlt.transformer — get_cleaning_transformer()"]
             direction TB
-            ces["clean_empty_strings()<br/>empty string → None<br/>in numeric fields"]
-            adv["assign_default_values()<br/>None or empty → declared default"]
-            ces --> adv
+            ces["clean_empty_strings()<br/>empty string → None<br/>in non-text fields"]
         end
 
         loop --> pg
@@ -223,9 +220,8 @@ flowchart TB
     end
 
     nf -.-> ces
-    dv -.-> adv
 
-    adv --> norm
+    ces --> norm
 
     subgraph load["Load — dlt"]
         direction TB
@@ -246,12 +242,14 @@ flowchart TB
   discovery and downstream model generation.
 - Label changes, duplicate/non-Latin labels, and names matching top-level system keys therefore
   cannot split history or overwrite a value.
+- A Yes/No field nobody has set loads as `NULL`. Knack's default for it is in
+  `_kn_field_catalog.default_value`, not in the rows, because changing a default must not
+  create a new version of every blank record.
 - Knack's row id arrives as the top-level `id` key and is renamed to `record_id`, which
   is the pipeline's primary key. A field labelled "ID" remains under its immutable `field_N`
   column. The key is taken from the payload, not from Knack's auto-added "Record ID" field, so it
   works identically on apps that predate that field.
-- `numeric_fields` and `default_values` are keyed on Knack field keys, which are unique across
-  the app. Rows keep those keys all the way to the warehouse; nothing is renamed but `id`.
+- `non_text_fields` is a set of Knack field keys, which are unique across the app. Rows keep those keys all the way to the warehouse; nothing is renamed but `id`.
 
 ---
 
@@ -287,7 +285,7 @@ sequenceDiagram
     Note over CLI,Sleuth: one app id drives metadata,<br/>records and naming
 
     CLI->>Src: build_knack_resources(kn_app, client)
-    Src->>Src: field_cleaning_rules(kn_app)
+    Src->>Src: non_text_field_keys(kn_app)
 
     loop per Knack object
         Src->>Src: chain resource into transformer

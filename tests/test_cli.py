@@ -609,3 +609,15 @@ def test_a_field_type_change_stays_visible_in_the_label_views(tmp_path, monkeypa
         assert con.execute(f'select "Name" from "{schema}"."Customers"').fetchall() == [("five",)]
         assert con.execute(f'select "Name" from "{schema}"."Customers_history" '
                            f"order by valid_from").fetchall() == [("5",), ("five",)]
+
+
+def test_the_catalog_has_a_default_column_even_when_no_field_declares_one(tmp_path, monkeypatch):
+    """Queries coalesce against it, so it must exist in every warehouse."""
+    import knack_elt.cli as cli_module
+
+    db_path, app_id = tmp_path / "w.duckdb", "cli-defaults-1"
+    assert _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "a"}]).exit_code == 0
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(
+            f'select default_value from "{cli_module.stable_app_identifier(app_id)}"._kn_field_catalog'
+        ).fetchall() == [(None,)]

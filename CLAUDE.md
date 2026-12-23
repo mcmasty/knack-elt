@@ -92,12 +92,16 @@ previously ended up pointing at different apps.
   `total_records` the shortfall check cannot catch what the skip removed.
 
 **mapping.py** — field cleaning metadata
-- `field_cleaning_rules(app_metadata: Application)`: takes a knack-sleuth `Application` (not raw
-  API JSON) and returns `numeric_fields` and `default_values`, both keyed on Knack field key
+- `non_text_field_keys(app_metadata: Application)`: takes a knack-sleuth `Application` (not raw
+  API JSON) and returns the Knack field keys whose empty strings load as NULL
+- `declared_default(field)`: a boolean's default, for `_kn_field_catalog.default_value` only.
+  **Never write defaults into rows**: a default is an editable setting, so changing one would give
+  every blank record a new SCD2 version
 - Labels are deliberately not physical identifiers. This prevents label renames and collisions
   with top-level Knack user-system keys such as `account_status` from dropping data.
-- `NUMERIC_FIELD_TYPES` drives empty-string→NULL cleaning: `number`, `currency`, `link`,
-  `date_time`, `auto_increment`, `count`, `sum`, `min`, `max`, `average`, `equation`, `rating`.
+- `NON_TEXT_FIELD_TYPES` drives empty-string→NULL cleaning: `number`, `currency`, `link`,
+  `date_time`, `auto_increment`, `count`, `sum`, `min`, `max`, `average`, `equation`, `rating`,
+  `boolean`.
   Omitting a type means that column types as VARCHAR full of `''` — add new types here.
 
 **labels.py** — the label view layer: current Knack labels as browsable views over the
@@ -155,8 +159,7 @@ the default. The label catalogs replace.
 both resource and transformer. `columns={RECORD_KEY: {"merge_key": False}}` works around a suspected
 dlt bug.
 
-**Cleaning**: `numeric_fields` and `default_values` are keyed on Knack field keys *only*. Do not
-register them under a slug or label — those can never match a row. There is deliberately no JSON-string cleaning: `format=raw`
+**Cleaning**: `non_text_fields` holds Knack field keys *only*. Do not register fields under a slug or label — those can never match a row. There is deliberately no JSON-string cleaning: `format=raw`
 returns rich fields as dicts and `max_table_nesting=0` leaves dlt to serialise them.
 
 **Stable table names**: `destination_table_name()` always returns the immutable object key.
