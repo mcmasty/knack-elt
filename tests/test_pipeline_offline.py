@@ -820,3 +820,135 @@ def test_stable_app_identifier_depends_on_app_id_not_slug():
     }]
     assert fields[0]["column_name"] == "field_1"
     assert fields[0]["field_name"] == "X"
+
+
+# --- Signed file links ----------------------------------------------------------------
+# Knack signs file links afresh on every read. Everything below is invented.
+
+_ASSET = "https://files.example.test/assets/app_0000/file_0001/report.pdf"
+
+
+def _signed(link, signature, date="20260101T000000Z"):
+    return (
+        f"{link}?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        f"&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"
+        f"&X-Amz-Credential=EXAMPLEKEY%2F20260101%2Fus-east-1%2Fs3%2Faws4_request"
+        f"&X-Amz-Date={date}&X-Amz-Expires=604800"
+        f"&X-Amz-Signature={signature}&X-Amz-SignedHeaders=host"
+        f"&response-content-disposition=attachment%3B%20filename%3D%22report.pdf%22"
+        f"&response-content-type=application%2Fpdf"
+        f"&x-amz-checksum-mode=ENABLED&x-id=GetObject"
+    )
+
+
+def _file_value(signature, filename="report.pdf"):
+    return {
+        "id": "file_0001", "application_id": "app_0000", "type": "file",
+        "source": "upload", "filename": filename,
+        "url": "https://api.example.test/v1/applications/app_0000/download/asset/file_0001/report.pdf",
+        "signed_url": _signed(_ASSET, signature),
+        "signed_url_inline": _signed(_ASSET, signature + "1"),
+        "thumb_url": "", "size": 1234, "field_key": "field_2", "checksum": "abc123",
+    }
+
+
+def _files_app():
+    return make_app([make_object("object_1", "Documents", [
+        ("field_1", "Notes", "paragraph_text"),
+        ("field_2", "Attachment", "file"),
+        ("field_3", "Photo", "image"),
+    ])])
+
+
+def _load_twice(tmp_path, first, second):
+    db = tmp_path / "t.duckdb"
+    for rows in (first, second):
+        load(_files_app(), FakeClient({"object_1": rows}), db).close()
+    return duckdb.connect(str(db))
+
+
+def test_resigned_file_links_do_not_add_a_version(tmp_path):
+    con = _load_twice(tmp_path,
+                      [{"id": "1", "field_2": _file_value("aaaa"), "field_3": _signed(_ASSET, "aaaa")}],
+                      [{"id": "1", "field_2": _file_value("bbbb"), "field_3": _signed(_ASSET, "bbbb")}])
+    assert con.execute("select count(*) from fresh_app.object_1").fetchone()[0] == 1
+    con.close()
+
+
+def test_a_changed_filename_still_adds_a_version(tmp_path):
+    con = _load_twice(tmp_path, [{"id": "1", "field_2": _file_value("aaaa")}],
+                      [{"id": "1", "field_2": _file_value("bbbb", filename="report-v2.pdf")}])
+    assert con.execute("select count(*) from fresh_app.object_1").fetchone()[0] == 2
+    con.close()
+
+
+def test_no_signature_reaches_the_warehouse(tmp_path):
+    con = load(_files_app(), FakeClient({"object_1": [{
+        "id": "1", "field_2": [_file_value("aaaa")], "field_3": _signed(_ASSET, "aaaa"),
+    }]}), tmp_path / "t.duckdb")
+    dumped = str(con.execute("select * from fresh_app.object_1").fetchall())
+    assert "x-amz-" not in dumped.lower()
+    stored = con.execute("select field_2 from fresh_app.object_1").fetchone()[0]
+    assert _ASSET in stored and "report.pdf" in stored
+    con.close()
+
+
+def _strip(value):
+    from knack_elt.knack_dlt import strip_signed_links
+    return strip_signed_links(value)
+
+
+def test_a_file_dict_keeps_every_key_but_the_signature():
+    value = _file_value("aaaa")
+    assert _strip(value) == {**value, "signed_url": _ASSET, "signed_url_inline": _ASSET}
+
+
+def test_a_list_of_file_dicts_is_stripped():
+    assert [v["signed_url"] for v in _strip([_file_value("a"), _file_value("b")])] == [_ASSET, _ASSET]
+
+
+def test_a_json_string_is_stripped_and_otherwise_unchanged():
+    import json
+    for text in (json.dumps(_file_value("aaaa")), json.dumps([_file_value("aaaa")]),
+                 json.dumps(_file_value("aaaa")).replace("/", "\\/"),
+                 json.dumps(_file_value("aaaa")).replace("&", "\\u0026")):
+        stripped = _strip(text)
+        assert "x-amz-" not in stripped.lower()
+        expected = text.split("?")[0]
+        assert stripped.startswith(expected)
+    assert json.loads(_strip(json.dumps(_file_value("aaaa")))) == _strip(_file_value("aaaa"))
+
+
+def test_a_plain_signed_url_is_stripped():
+    assert _strip(_signed(_ASSET, "aaaa")) == _ASSET
+    # Parameter names match without regard to case.
+    assert _strip(_signed(_ASSET, "aaaa").lower()) == _ASSET.lower()
+
+
+def test_html_links_are_stripped_with_escaped_ampersands():
+    html = (f'<a href="{_signed(_ASSET, "aaaa").replace("&", "&amp;")}">report.pdf</a> '
+            f"<img src='{_signed(_ASSET, 'bbbb')}'>")
+    assert _strip(html) == f'<a href="{_ASSET}">report.pdf</a> <img src=\'{_ASSET}\'>'
+
+
+def test_unsigned_links_and_blank_values_are_unchanged():
+    for value in ("", None, [], {}, "https://www.example.test/page?id=7&lang=en",
+                  "https://www.example.test/report.pdf", {"url": "https://x.example.test/?a=1"}):
+        assert _strip(value) == value
+
+
+def test_blank_file_values_load_as_before(tmp_path):
+    con = load(_files_app(), FakeClient({"object_1": [
+        {"id": "1", "field_1": "", "field_2": "", "field_3": ""},
+    ]}), tmp_path / "t.duckdb")
+    assert con.execute("select field_2, field_3 from fresh_app.object_1").fetchone() == ("", "")
+    con.close()
+
+
+def test_a_signed_link_in_a_text_field_is_kept(tmp_path):
+    typed = _signed(_ASSET, "aaaa")
+    con = load(_files_app(), FakeClient({"object_1": [
+        {"id": "1", "field_1": typed, "field_2": _file_value("aaaa")},
+    ]}), tmp_path / "t.duckdb")
+    assert con.execute("select field_1 from fresh_app.object_1").fetchone()[0] == typed
+    con.close()

@@ -15,6 +15,9 @@ NON_TEXT_FIELD_TYPES = frozenset({
     'boolean',
 })
 
+# Field types whose values carry Knack's temporary signed download links.
+FILE_FIELD_TYPES = frozenset({'file', 'image'})
+
 
 def non_text_field_keys(app_metadata: Application) -> set[str]:
     """Keys of the fields whose empty strings load as NULL. Keys are unique app-wide."""

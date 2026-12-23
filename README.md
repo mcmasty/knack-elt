@@ -347,6 +347,20 @@ from your_dataset.some_table
 
 `where not field_1` skips the `NULL` rows, so use the `coalesce` form when blank should count as No.
 
+### File and image fields
+
+Knack hands out file and image links that are signed for each read and expire after 7 days. The
+pipeline drops the signature (the query string) from those links before loading, so a file
+field changes version only when the file does. A stored link is therefore **not a working
+download link** on its own: to open a file, read a fresh link for the record from Knack. The
+other parts of the value — file name, size, checksum, ids — load unchanged. Signed links in
+other field types, such as one pasted into a text field, are left exactly as they were typed.
+
+> **Upgrading from 0.7.0 or earlier:** the first sync after upgrading gives every record that has
+> a file or image one last new version, with the signatures removed. After that, those records
+> change only when they are edited. Older versions keep the signed links they were loaded with;
+> those links have expired, or will within 7 days of being loaded.
+
 > **Source-consistency caveat.** Knack's record API pages by number,
 > not by cursor, so a record inserted or deleted *while a multi-page extraction is running*
 > shifts the page boundaries under it, and a record can slide across a boundary and be missed.

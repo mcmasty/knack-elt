@@ -164,6 +164,11 @@ dlt bug.
 
 **Cleaning**: `non_text_fields` holds Knack field keys *only*. Do not register fields under a slug or label — those can never match a row. There is deliberately no JSON-string cleaning: `format=raw`
 returns rich fields as dicts and `max_table_nesting=0` leaves dlt to serialise them.
+The one exception is `strip_signed_links()`, applied to `file` and `image` fields only
+(`FILE_FIELD_TYPES`): it drops the query string from any link carrying `X-Amz-Signature`,
+in dicts, lists and any string (plain URL, JSON text, HTML). Knack re-signs those links on every
+read, so storing them gave every record with a file a new SCD2 version each sync. Do not widen it
+to text fields — a signed link a user typed is their data.
 
 **Stable table names**: `destination_table_name()` always returns the immutable object key.
 Duplicate, renamed and non-Latin labels cannot change or collide with physical tables.

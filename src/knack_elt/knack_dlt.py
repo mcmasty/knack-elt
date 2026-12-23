@@ -4,6 +4,7 @@ Nothing in this module is app-specific: every name, object key, and credential i
 passed in by the caller (see `cli.py`).
 """
 import logging
+import re
 
 import dlt
 import requests
@@ -13,7 +14,7 @@ from dlt.sources.helpers.rest_client.auth import APIKeyAuth
 from dlt.sources.helpers.rest_client.paginators import PageNumberPaginator
 from knack_sleuth import Application
 
-from .mapping import non_text_field_keys
+from .mapping import FILE_FIELD_TYPES, non_text_field_keys
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +245,44 @@ def clean_empty_strings(row, non_text_fields):
     return row
 
 
-def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fields=()):
+# A link, wherever it sits in a string: alone, in JSON (where "/" may be "\/"), or in
+# HTML. It ends at whitespace, a quote or a tag bracket.
+_LINK = re.compile(r"""https?:[^\s"'<>]+""", re.IGNORECASE)
+# Query separators: "&", HTML's "&amp;", and JSON's "\u0026".
+_QUERY_SEPARATOR = re.compile(r"&amp;|\\u0026|&", re.IGNORECASE)
+
+
+def _unsigned_link(match):
+    """The link without its query string, if that query carries an AWS signature."""
+    link = match.group(0)
+    base, mark, rest = link.partition("?")
+    if not mark:
+        return link
+    query, hash_, fragment = rest.partition("#")
+    names = {part.partition("=")[0].lower() for part in _QUERY_SEPARATOR.split(query)}
+    if "x-amz-signature" not in names:
+        return link
+    return base + hash_ + fragment
+
+
+def strip_signed_links(value):
+    """Drop the query string from every signed link in a file or image value.
+
+    Knack signs file links afresh on every read, and they expire after 7 days. Stored
+    as they arrive, they would give every record with a file a new SCD2 version each
+    sync, and hand anyone who can read the warehouse a working download link. Every
+    other key and value, including a link with an ordinary query string, is kept.
+    """
+    if isinstance(value, str):
+        return _LINK.sub(_unsigned_link, value) if "?" in value else value
+    if isinstance(value, dict):
+        return {key: strip_signed_links(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_signed_links(item) for item in value]
+    return value
+
+
+def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fields=(), file_fields=()):
     # The resource keeps its original `remap_` name: dlt records it in the schema of
     # every existing warehouse.
     @dlt.transformer(name=f"remap_{object_id}", table_name=table_name,
@@ -258,6 +296,11 @@ def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fie
                      }
                      )
     def clean_row(row):
+        # Only file and image fields: a signed link typed into a text field is the
+        # user's data.
+        for key in file_fields:
+            if key in row:
+                row[key] = strip_signed_links(row[key])
         return clean_empty_strings(row, non_text_fields)
 
     return clean_row
@@ -291,6 +334,7 @@ def build_knack_resources(
         transformer_resource = get_cleaning_transformer(
             table_name, obj.key, non_text_fields,
             boolean_fields=[field.key for field in obj.fields if field.type == "boolean"],
+            file_fields=[field.key for field in obj.fields if field.type in FILE_FIELD_TYPES],
         )
         resources.append(table_resource | transformer_resource)
 
