@@ -32,6 +32,7 @@ from knack_elt.labels import (
     labels_schema_name,
     plan_label_views,
 )
+from knack_elt.mapping import declared_default
 
 # pretty_exceptions_show_locals is already off by default in Typer >= 0.17, but the
 # pin is a floor: an unhandled exception must never print the API key or the
@@ -397,6 +398,7 @@ def schema_catalog_rows(kn_app, app_id: str):
             "field_name": field.name,
             "column_name": field.key,
             "field_type": field.type,
+            "default_value": declared_default(field),
         }
         for obj in kn_app.objects
         for field in obj.fields
@@ -404,11 +406,11 @@ def schema_catalog_rows(kn_app, app_id: str):
     return objects, fields
 
 
-def replace_catalog(pipeline, table_name: str, rows: list[dict]) -> None:
+def replace_catalog(pipeline, table_name: str, rows: list[dict], columns=None) -> None:
     """Make a catalog table hold exactly `rows`. dlt creates no load job for an empty
     list, so an app with nothing left in it needs an explicit truncate."""
     if rows:
-        pipeline.run(rows, table_name=table_name, write_disposition="replace")
+        pipeline.run(rows, table_name=table_name, write_disposition="replace", columns=columns)
     elif table_name in pipeline.default_schema.tables:
         with pipeline.sql_client() as sql_client:
             sql_client.truncate_tables(table_name)
@@ -556,7 +558,11 @@ def run_pipeline(
         # them so analysts can discover the schema without making labels identifiers.
         object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
         replace_catalog(knack_dlt_pipeline, OBJECT_CATALOG, object_catalog)
-        replace_catalog(knack_dlt_pipeline, FIELD_CATALOG, field_catalog)
+        replace_catalog(
+            knack_dlt_pipeline, FIELD_CATALOG, field_catalog,
+            # Typed, so the column exists even in an app where no field declares a default.
+            columns={"default_value": {"data_type": "bool"}},
+        )
 
         # Keep the data run's own bookkeeping alongside the data. Capture the trace
         # before loading these bookkeeping rows so `_trace` describes the actual sync.

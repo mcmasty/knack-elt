@@ -73,9 +73,8 @@ four — MotherDuck, dbt and Preset, orchestrated by a daily GitHub Actions job 
   `object_N` and `field_N` keys, so renaming an app, object or field cannot split history or
   silently move current values. `_kn_object_catalog` and `_kn_field_catalog` keep the current
   human-readable labels beside those keys. Knack's own row id is loaded as `record_id`.
-- **Cleans what the API hands back.** Empty strings become `NULL` in numeric fields, and
-  boolean fields get the default declared in Knack, so a column of numbers types as numbers
-  rather than as text full of `''`.
+- **Cleans what the API hands back.** Empty strings become `NULL` in number, date and Yes/No
+  fields, so a column of numbers types as numbers rather than as text full of `''`.
 - **Keeps history.** Loads with dlt's SCD2 merge strategy keyed on the Knack record id, so an
   edit retires the old row and appends a new one. Tables are kept flat
   (`max_table_nesting=0`) — one table per Knack object, no nested child tables.
@@ -325,6 +324,28 @@ A record deleted in Knack survives only as a *retired* row, so filtering on
 `_dlt_valid_to is null` alone silently drops exactly the history you built the warehouse for.
 And aggregating without `latest_version` double-counts, because every past version is still a
 row. The [architecture doc](docs/ARCHITECTURE.md#4-scd2-row-lifecycle) works through both.
+
+### Blank Yes/No fields
+
+A Yes/No field that nobody has set loads as `NULL`. The Knack app shows its default instead, which
+is in `_kn_field_catalog.default_value`. To see what the app shows:
+
+```sql
+select
+    record_id,
+    coalesce(field_1, (
+        select default_value from your_dataset._kn_field_catalog where field_key = 'field_1'
+    )) as is_active
+from your_dataset.some_table
+```
+
+> **Upgrading from 0.6.1 or earlier (breaking):** those releases wrote the default into blank rows.
+> The first sync after upgrading gives every record with a blank Yes/No field one new version, and
+> its live value becomes `NULL`; older versions keep the default. Update queries that filter on
+> Yes/No fields *before* upgrading. Going back to an older release adds another version to each of
+> those records.
+
+`where not field_1` skips the `NULL` rows, so use the `coalesce` form when blank should count as No.
 
 > **Source-consistency caveat.** Knack's record API pages by number,
 > not by cursor, so a record inserted or deleted *while a multi-page extraction is running*
