@@ -249,6 +249,24 @@ def resolve_options(app_id: str | None, destination: str, db_path: Path | None,
     return app_id, name
 
 
+def resolve_excluded_fields(flags: list[str] | None, kn_app) -> frozenset[str]:
+    """Field keys to leave out: the flags, or KNACK_EXCLUDE_FIELDS when there are none.
+
+    An unknown key stops the run. Ignoring it would load a field someone asked to
+    leave out, and a typo is the likeliest cause.
+    """
+    raw = flags or settings.exclude_fields.split(",")
+    excluded = frozenset(key.strip() for key in raw if key.strip())
+    known = {field.key for obj in kn_app.objects for field in obj.fields}
+    if unknown := sorted(excluded - known):
+        fail(
+            f"cannot exclude {', '.join(unknown)}: this app has no such field. Use field "
+            f"keys such as field_12, from _kn_field_catalog. If a field was deleted in "
+            f"Knack, remove it from --exclude-field or KNACK_EXCLUDE_FIELDS."
+        )
+    return excluded
+
+
 def _stdin_is_tty() -> bool:
     """A seam: Typer's CliRunner substitutes its own stdin stream during `invoke`,
     so tests patch this function rather than `sys.stdin.isatty` directly."""
@@ -381,7 +399,7 @@ def finish_pending_load(pipeline, warehouse: str, discard: bool = False) -> None
     marker.write_text(warehouse)
 
 
-def schema_catalog_rows(kn_app, app_id: str):
+def schema_catalog_rows(kn_app, app_id: str, exclude_fields=frozenset()):
     """Current human-readable labels for the stable physical object/field keys.
 
     `app_id` is how `warn_on_sibling_warehouse` tells whose warehouse a file is.
@@ -402,6 +420,7 @@ def schema_catalog_rows(kn_app, app_id: str):
         }
         for obj in kn_app.objects
         for field in obj.fields
+        if field.key not in exclude_fields
     ]
     return objects, fields
 
@@ -490,6 +509,13 @@ def run_pipeline(
         help="Drop a load that an earlier run could not finish, instead of completing it "
              "first. Record versions only that load captured are lost.",
     ),
+    exclude_field: list[str] = typer.Option(
+        None,
+        "--exclude-field",
+        help="Leave a field out of the sync, by key (field_12). Repeatable. Defaults to "
+             "$KNACK_EXCLUDE_FIELDS, comma-separated. Use the same list on every run: "
+             "a change adds a new version of the records it affects.",
+    ),
 ):
     """Run the ELT pipeline for a Knack application."""
     final_app_id, final_name = resolve_options(app_id, destination, db_path, name)
@@ -498,6 +524,7 @@ def run_pipeline(
         fail("a Knack REST API key is required to read records. Provide it via --api-key or set KNACK_API_KEY.")
 
     kn_app = load_app_metadata(app_id=final_app_id, refresh=refresh_metadata).application
+    excluded = resolve_excluded_fields(exclude_field, kn_app)
 
     # App slugs are editable display metadata. All physical identities derive from
     # the immutable application id so a URL rename cannot split SCD2 history.
@@ -528,6 +555,8 @@ def run_pipeline(
     summary.add_row("Destination", warehouse.label)
     summary.add_row("Dataset", warehouse.identifier)
     summary.add_row("dlt pipeline", warehouse.pipeline_name)
+    if excluded:
+        summary.add_row("Excluded", ", ".join(sorted(excluded)))
     console.print(summary)
 
     dlt.config["load.workers"] = 3
@@ -545,6 +574,7 @@ def run_pipeline(
                 client,
                 skip_unreadable=skip_unreadable,
                 extraction_status=extraction_status,
+                exclude_fields=excluded,
             )
         )
         data_trace = knack_dlt_pipeline.last_trace
@@ -556,7 +586,7 @@ def run_pipeline(
 
         # Physical tables/columns use immutable keys. Keep the current labels beside
         # them so analysts can discover the schema without making labels identifiers.
-        object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
+        object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id, excluded)
         replace_catalog(knack_dlt_pipeline, OBJECT_CATALOG, object_catalog)
         replace_catalog(
             knack_dlt_pipeline, FIELD_CATALOG, field_catalog,

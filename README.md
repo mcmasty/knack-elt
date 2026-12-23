@@ -271,6 +271,24 @@ says the owner is unknown.
 | `--refresh-metadata` | Re-fetch app metadata instead of reusing knack-sleuth's 24h on-disk cache |
 | `--skip-unreadable` | Log and continue past an object only when its first request returns HTTP 403. Authentication failures, rate limits, timeouts, server errors and failures after any row was yielded still abort the run. |
 | `--discard-pending` | Drop a load that an earlier run could not finish, instead of completing it first. Record versions only that load captured are lost. |
+| `--exclude-field` | Leave a field out of the sync, by key. Repeatable (see below) |
+
+### Leaving a field out
+
+A formula based on today's date changes on every record every day, and each change is a new
+version. If you do not need such a field, leave it out by key:
+
+```bash
+knack-elt run-pipeline --exclude-field field_12 --exclude-field field_34
+```
+
+For scheduled runs, set `KNACK_EXCLUDE_FIELDS=field_12,field_34` instead; flags replace that list.
+Use the same list every time. Starting or stopping an exclusion adds one new version of each record
+in that table.
+
+The field also leaves `_kn_field_catalog`, and the label views after the next `refresh-views`.
+Versions stored earlier keep its values, so this does not erase data already in the warehouse. A
+key the app does not have is an error.
 
 ### Duplicate live rows from older releases
 
@@ -300,6 +318,7 @@ Read from the environment or a `.env` file via `pydantic-settings`
 | --- | --- |
 | `KNACK_APP_ID` | Knack application id — also the default for `--app-id` |
 | `KNACK_API_KEY` | Knack REST API key, sent as `X-Knack-REST-API-Key` |
+| `KNACK_EXCLUDE_FIELDS` | Field keys to leave out of the sync, comma-separated |
 | `motherduck_api_key` | MotherDuck token, when the destination is MotherDuck |
 
 ## Querying what you get

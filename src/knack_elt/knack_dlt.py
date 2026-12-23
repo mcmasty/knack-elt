@@ -282,7 +282,8 @@ def strip_signed_links(value):
     return value
 
 
-def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fields=(), file_fields=()):
+def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fields=(), file_fields=(),
+                             exclude_fields=frozenset()):
     # The resource keeps its original `remap_` name: dlt records it in the schema of
     # every existing warehouse.
     @dlt.transformer(name=f"remap_{object_id}", table_name=table_name,
@@ -296,6 +297,9 @@ def get_cleaning_transformer(table_name, object_id, non_text_fields, boolean_fie
                      }
                      )
     def clean_row(row):
+        # Dropped, not blanked: dlt hashes the whole row, and a field that is absent
+        # cannot create a version.
+        row = {key: value for key, value in row.items() if key not in exclude_fields}
         # Only file and image fields: a signed link typed into a text field is the
         # user's data.
         for key in file_fields:
@@ -312,6 +316,7 @@ def build_knack_resources(
     client: RESTClient,
     skip_unreadable: bool = False,
     extraction_status: dict | None = None,
+    exclude_fields: frozenset[str] = frozenset(),
 ):
     """One resource+transformer pair per Knack object, chained with the pipe operator."""
     resources = []
@@ -333,8 +338,10 @@ def build_knack_resources(
         )
         transformer_resource = get_cleaning_transformer(
             table_name, obj.key, non_text_fields,
-            boolean_fields=[field.key for field in obj.fields if field.type == "boolean"],
+            boolean_fields=[field.key for field in obj.fields
+                            if field.type == "boolean" and field.key not in exclude_fields],
             file_fields=[field.key for field in obj.fields if field.type in FILE_FIELD_TYPES],
+            exclude_fields=exclude_fields,
         )
         resources.append(table_resource | transformer_resource)
 

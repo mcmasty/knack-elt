@@ -56,6 +56,7 @@ def blank_settings(monkeypatch):
     monkeypatch.setattr(settings, "knack_api_key", "", raising=False)
     monkeypatch.setattr(settings, "motherduck_api_key", "", raising=False)
     monkeypatch.setattr(settings, "warehouse_name", "", raising=False)
+    monkeypatch.setattr(settings, "exclude_fields", "", raising=False)
 
 
 def test_version_flag_reports_the_package_version():
@@ -530,7 +531,8 @@ def test_named_warehouse_of_unknown_origin_still_warns(tmp_path):
     assert "knack_older_data" in warning and "does not say which app" in warning
 
 
-def _run_pipeline(monkeypatch, db_path, app_id, rows, *args, field_type="short_text"):
+def _run_pipeline(monkeypatch, db_path, app_id, rows, *args, field_type="short_text",
+                  extra_fields=()):
     """A real `run-pipeline` against synthetic metadata and records."""
     from types import SimpleNamespace
 
@@ -538,13 +540,84 @@ def _run_pipeline(monkeypatch, db_path, app_id, rows, *args, field_type="short_t
 
     import knack_elt.cli as cli_module
 
-    app = make_app([make_object("object_1", "Customers", [("field_1", "Name", field_type)])])
+    app = make_app([make_object("object_1", "Customers", [("field_1", "Name", field_type),
+                                                       *extra_fields])])
     monkeypatch.setattr(cli_module, "load_app_metadata",
                         lambda app_id, refresh=False: SimpleNamespace(application=app))
     monkeypatch.setattr(cli_module, "create_rest_client",
                         lambda app_id, api_key: FakeClient({"object_1": rows}))
     return runner.invoke(cli, ["run-pipeline", "--app-id", app_id, "--api-key", "k",
                                "--db-path", str(db_path), *args])
+
+
+_AGE = [("field_2", "Age in days", "equation")]
+
+
+def _rows(age, name="a"):
+    return [{"id": "1", "field_1": name, "field_2": age}]
+
+
+def _count(db_path, app_id, table="object_1"):
+    import knack_elt.cli as cli_module
+
+    with duckdb.connect(str(db_path)) as con:
+        return con.execute(
+            f'select count(*) from "{cli_module.stable_app_identifier(app_id)}".{table}'
+        ).fetchone()[0]
+
+
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_an_excluded_field_adds_no_versions(tmp_path, monkeypatch, source):
+    """A formula based on today's date changes every record, every day."""
+    from knack_elt.config import settings
+
+    db_path, app_id, args = tmp_path / "w.duckdb", f"cli-exclude-{source}", []
+    if source == "flag":
+        args = ["--exclude-field", "field_2"]
+    else:
+        monkeypatch.setattr(settings, "exclude_fields", " field_2, ", raising=False)
+
+    for age, name, versions in ((1, "a", 1), (2, "a", 1), (3, "b", 2)):
+        result = _run_pipeline(monkeypatch, db_path, app_id, _rows(age, name), *args,
+                               extra_fields=_AGE)
+        assert result.exit_code == 0, result.output
+        assert _count(db_path, app_id) == versions
+    assert _count(db_path, app_id, "_kn_field_catalog") == 1
+
+
+def test_excluding_a_field_later_adds_one_version_and_keeps_its_history(tmp_path, monkeypatch):
+    import knack_elt.cli as cli_module
+
+    db_path, app_id = tmp_path / "w.duckdb", "cli-exclude-later"
+    _run_pipeline(monkeypatch, db_path, app_id, _rows(1), extra_fields=_AGE)
+    for age in (2, 3):
+        result = _run_pipeline(monkeypatch, db_path, app_id, _rows(age), "--exclude-field",
+                               "field_2", extra_fields=_AGE)
+        assert result.exit_code == 0, result.output
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(
+            f'select field_2 from "{cli_module.stable_app_identifier(app_id)}".object_1 '
+            f"order by _dlt_valid_from"
+        ).fetchall() == [(1,), (None,)]
+
+
+def test_an_excluded_boolean_gets_no_column(tmp_path, monkeypatch):
+    db_path, app_id = tmp_path / "w.duckdb", "cli-exclude-bool"
+    result = _run_pipeline(monkeypatch, db_path, app_id, _rows(True), "--exclude-field",
+                           "field_2", extra_fields=[("field_2", "Active", "boolean")])
+    assert result.exit_code == 0, result.output
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("select count(*) from information_schema.columns "
+                           "where column_name = 'field_2'").fetchone()[0] == 0
+
+
+def test_excluding_an_unknown_field_stops_before_anything_is_written(tmp_path, monkeypatch):
+    db_path = tmp_path / "w.duckdb"
+    result = _run_pipeline(monkeypatch, db_path, "cli-exclude-typo", _rows(1),
+                           "--exclude-field", "field_99", extra_fields=_AGE)
+    assert result.exit_code == 1
+    assert "field_99" in result.output
+    assert not db_path.exists()
 
 
 def _leave_a_load_unfinished(db_path, app_id, field_1):
