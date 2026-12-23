@@ -11,12 +11,12 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
     "dlt[duckdb]>=1.30.0",
-    "httpx[http2]>=0.28.1",
     "knack-sleuth>=0.7.1",
     "pydantic-settings>=2.15.0",
     "requests>=2.32.0",

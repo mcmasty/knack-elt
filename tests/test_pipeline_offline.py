@@ -17,7 +17,7 @@ from knack_elt.knack_dlt import (
     build_knack_resources,
     reconcile_scd2_tables,
 )
-from knack_elt.mapping import create_app_mappings
+from knack_elt.mapping import field_cleaning_rules
 
 
 def make_object(key, name, fields, singular=None):
@@ -129,17 +129,13 @@ def load(app, client, db_path, **kwargs):
     return duckdb.connect(str(db_path))
 
 
-def test_fields_use_stable_knack_keys(collision_app):
-    field_mappings, _, numeric_fields, _ = create_app_mappings(collision_app)
-    columns = list(field_mappings["object_1"].values())
-
-    assert columns == [f"field_{i}" for i in range(1, 10)]
-    # Registered by Knack field key: cleaning runs before the remap, so a slug would
-    # never match. The behavioural check (empty equation -> NULL) is in the load test.
-    assert "field_9" in numeric_fields, "equation fields must be numeric-cleaned"
+def test_numeric_fields_are_registered_by_knack_key(collision_app):
+    numeric_fields, _ = field_cleaning_rules(collision_app)
+    # The behavioural check (empty equation -> NULL) is in the load test.
+    assert numeric_fields == {"field_1", "field_2", "field_3", "field_9"}
 
 
-def test_records_survive_the_remap(collision_app, tmp_path):
+def test_records_survive_cleaning(collision_app, tmp_path):
     rows = [
         {"id": "r1", "field_1": "", "field_2": "10.5", "field_3": "1", "field_4": "x",
          "field_5": "a", "field_6": "b", "field_7": "mine", "field_8": "mine", "field_9": ""},
@@ -374,30 +370,27 @@ def test_colliding_objects_do_not_retire_each_others_rows(tmp_path):
     con.close()
 
 
-def test_record_id_label_never_claims_the_merge_key():
-    """Tripwire, not behavior: under identity mapping this holds trivially. It fails
-    the moment anyone reintroduces label-derived column names."""
-    app = make_app([make_object("object_1", "顧客", [
-        ("field_1", "Record ID", "short_text"),
-        ("field_2", "Name", "short_text"),
-    ], singular="顧客")])
-    field_mappings, _, _, _ = create_app_mappings(app)
-    slugs = list(field_mappings["object_1"].values())
-
-    assert "record_id" not in slugs, f"a field claimed the merge key's column: {slugs}"
-    assert len(slugs) == len(set(slugs)), slugs
+def _field_columns(con):
+    return [name for (name,) in con.execute(
+        "select column_name from information_schema.columns "
+        "where table_schema = 'fresh_app' and table_name = 'object_1' "
+        "and column_name like 'field%' order by ordinal_position"
+    ).fetchall()]
 
 
-def test_colliding_labels_keep_distinct_stable_columns():
-    """Tripwire, not behavior - see the note on the test above."""
+def test_labels_never_name_a_physical_column(tmp_path):
+    """Fails the moment anyone reintroduces label-derived column names: a field labelled
+    "Record ID" would claim the merge key, and near-identical labels would collide."""
     app = make_app([make_object("object_1", "Invoices", [
-        ("field_1", "Total ($)", "currency"),
-        ("field_2", "Total (%)", "number"),
-        ("field_13", "Total field 2", "short_text"),
+        ("field_1", "Record ID", "short_text"),
+        ("field_2", "Total ($)", "currency"),
+        ("field_3", "Total (%)", "number"),
     ], singular="Invoice")])
-    field_mappings, _, _, _ = create_app_mappings(app)
-    slugs = list(field_mappings["object_1"].values())
-    assert len(slugs) == len(set(slugs)), f"fallback collided: {slugs}"
+    rows = [{"id": "r1", "field_1": "mine", "field_2": 1, "field_3": 2}]
+    con = load(app, FakeClient({"object_1": rows}), tmp_path / "t.duckdb")
+    assert _field_columns(con) == ["field_1", "field_2", "field_3"]
+    assert con.execute("select record_id, field_1 from fresh_app.object_1").fetchall() == [("r1", "mine")]
+    con.close()
 
 
 class CountingClient(FakeClient):
@@ -742,7 +735,7 @@ def test_boolean_default_declared_in_knack_lands_in_duckdb(tmp_path):
     app = make_app([make_object("object_1", "Flags", [
         ("field_1", "Active", "boolean", {"default": True, "format": "yes_no"}),
     ])])
-    _, _, _, defaults = create_app_mappings(app)
+    _, defaults = field_cleaning_rules(app)
     assert defaults == {"field_1": True}, defaults
 
     con = load(app, FakeClient({"object_1": [

@@ -189,15 +189,13 @@ flowchart TB
     subgraph mapping["Schema pass — mapping.py"]
         direction TB
         meta["Knack app metadata<br/>GET /applications/{app_id}<br/>via knack-sleuth"]
-        cam["create_app_mappings()"]
+        cam["field_cleaning_rules()"]
         meta --> cam
-        cam --> om["object_mappings<br/>object_id → stable table object_N"]
-        cam --> fm["field_mappings<br/>object_id → field_key → field_key"]
         cam --> nf["numeric_fields<br/>number · currency · link · date_time<br/>auto_increment · count · sum · min · max<br/>average · equation · rating"]
         cam --> dv["default_values<br/>boolean field defaults"]
     end
 
-    om --> loop
+    meta --> loop
 
     subgraph build["Resource build — knack_dlt.py"]
         loop{{"for each Knack object"}}
@@ -207,28 +205,27 @@ flowchart TB
             pg["client.paginate<br/>/objects/{object_id}/records<br/>rows_per_page=1000 · format=raw"]
             stamp["rename id → record_id<br/>stamp _kn_table_name + _kn_object_id"]
             pk{"row has an id?"}
-            skip["log warning, drop row"]
-            pg --> stamp --> pk
+            skip["abort the run"]
+            pg --> pk
             pk -->|no| skip
+            pk -->|"yes — repeats skipped"| stamp
         end
 
-        subgraph transformer["dlt.transformer — get_remap_transformer()"]
+        subgraph transformer["dlt.transformer — get_cleaning_transformer()"]
             direction TB
             ces["clean_empty_strings()<br/>empty string → None<br/>in numeric fields"]
             adv["assign_default_values()<br/>None or empty → declared default"]
-            rk["remap_keys()<br/>field keys stay stable"]
-            ces --> adv --> rk
+            ces --> adv
         end
 
         loop --> pg
-        pk -->|"yes — chained with the pipe operator"| ces
+        stamp -->|"chained with the pipe operator"| ces
     end
 
     nf -.-> ces
     dv -.-> adv
-    fm -.-> rk
 
-    rk --> norm
+    adv --> norm
 
     subgraph load["Load — dlt"]
         direction TB
@@ -241,7 +238,7 @@ flowchart TB
     end
 ```
 
-**Notes on the mapping pass**
+**Notes on the schema pass**
 
 - Object and field labels are editable metadata, so they never identify physical warehouse
   objects. `object_12` remains table `object_12`; `field_73` remains column `field_73`.
@@ -253,10 +250,8 @@ flowchart TB
   is the pipeline's primary key. A field labelled "ID" remains under its immutable `field_N`
   column. The key is taken from the payload, not from Knack's auto-added "Record ID" field, so it
   works identically on apps that predate that field.
-- Cleaning runs **before** the remap only, so it matches on raw Knack field keys.
-  `numeric_fields` and `default_values` are registered under those raw keys only.
-- `remap_keys` falls back to the original key when no mapping exists, so an unmapped
-  object still loads — with `field_NN` column names.
+- `numeric_fields` and `default_values` are keyed on Knack field keys, which are unique across
+  the app. Rows keep those keys all the way to the warehouse; nothing is renamed but `id`.
 
 ---
 
@@ -274,7 +269,7 @@ sequenceDiagram
     participant Sleuth as knack-sleuth
     participant Src as build_knack_resources
     participant Knack as Knack REST API
-    participant Trf as remap transformer
+    participant Trf as cleaning transformer
     participant DLT as dlt pipeline
     participant Dest as DuckDB / MotherDuck
 
@@ -292,7 +287,7 @@ sequenceDiagram
     Note over CLI,Sleuth: one app id drives metadata,<br/>records and naming
 
     CLI->>Src: build_knack_resources(kn_app, client)
-    Src->>Src: create_app_mappings(kn_app)
+    Src->>Src: field_cleaning_rules(kn_app)
 
     loop per Knack object
         Src->>Src: chain resource into transformer
@@ -306,7 +301,7 @@ sequenceDiagram
             DLT->>Knack: GET /objects/{oid}/records?page=N
             Knack-->>DLT: records + total_pages
             DLT->>Trf: row
-            Trf-->>DLT: cleaned, remapped row
+            Trf-->>DLT: cleaned row
         end
     end
 

@@ -6,7 +6,6 @@ passed in by the caller (see `cli.py`).
 import logging
 
 import dlt
-import httpx
 import requests
 from dlt.common.normalizers.naming.snake_case import NamingConvention
 from dlt.sources.helpers.rest_client import RESTClient
@@ -14,7 +13,7 @@ from dlt.sources.helpers.rest_client.auth import APIKeyAuth
 from dlt.sources.helpers.rest_client.paginators import PageNumberPaginator
 from knack_sleuth import Application
 
-from .mapping import create_app_mappings, remap_keys
+from .mapping import field_cleaning_rules
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +77,7 @@ def _normalized_table_name(name: str) -> str | None:
     return normalized
 
 
-def destination_table_name(object_name: str, object_key: str, seen: dict) -> str:
+def destination_table_name(object_key: str, seen: set) -> str:
     """Return the stable physical table name for a Knack object.
 
     Object labels are editable and non-unique. Knack object keys are immutable,
@@ -88,23 +87,21 @@ def destination_table_name(object_name: str, object_key: str, seen: dict) -> str
     normalized = _normalized_table_name(object_key)
     if not normalized or normalized in seen:
         raise ValueError(f"Knack object key is not a unique usable table name: {object_key!r}")
-    seen[normalized] = object_key
+    seen.add(normalized)
     return object_key
 
 
-# dlt's RESTClient is requests-based, so a forbidden page raises requests' HTTPError.
-# httpx is matched too because the client is injected by the caller and knack-sleuth
-# uses httpx; getting this tuple wrong turns --skip-unreadable into a no-op.
-_HTTP_STATUS_ERRORS = (requests.exceptions.HTTPError, httpx.HTTPStatusError)
-
-
 def _is_forbidden_error(error: Exception) -> bool:
-    """Whether an exception chain contains an HTTP 403 response."""
+    """Whether an exception chain contains an HTTP 403 response.
+
+    dlt's RESTClient is requests-based, so a forbidden page raises requests' HTTPError.
+    Matching the wrong class here turns --skip-unreadable into a no-op.
+    """
     seen = set()
     current = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, _HTTP_STATUS_ERRORS):
+        if isinstance(current, requests.exceptions.HTTPError):
             # requests attaches no response when the failure was not a real reply.
             response = getattr(current, "response", None)
             if response is not None:
@@ -237,7 +234,7 @@ def get_knack_table_data(
 def clean_empty_strings(row, numeric_fields):
     """Empty string -> None for numeric-ish fields, so the column does not type as text.
 
-    Runs before the remap, so it matches raw Knack field keys. Iterating the row and
+    Iterating the row and
     testing membership keeps this O(row) rather than a scan of every field in the app,
     per row.
     """
@@ -255,25 +252,18 @@ def assign_default_values(row, default_values):
     return row
 
 
-def get_remap_transformer(table_name, object_id, field_mappings, numeric_fields, default_values):
+def get_cleaning_transformer(table_name, object_id, numeric_fields, default_values):
+    # The resource keeps its original `remap_` name: dlt records it in the schema of
+    # every existing warehouse.
     @dlt.transformer(name=f"remap_{object_id}", table_name=table_name,
                      write_disposition={"disposition": "merge", "strategy": "scd2"},
                      primary_key=RECORD_KEY,
                      columns={RECORD_KEY: {"merge_key": False}}  # to work around a possible bug in DLT
                      )
-    def remap_knack_field_id_to_name(row):
-        # Cleaning runs before the remap, so it matches on raw Knack field keys.
-        row = clean_empty_strings(row, numeric_fields)
-        row = assign_default_values(row, default_values)
+    def clean_row(row):
+        return assign_default_values(clean_empty_strings(row, numeric_fields), default_values)
 
-        field_mapping = field_mappings.get(object_id)
-        if field_mapping:
-            row = remap_keys(row, field_mapping)
-        else:
-            logger.info(f"No field mapping found for object_id {object_id}. Keeping original field names.")
-        return row
-
-    return remap_knack_field_id_to_name
+    return clean_row
 
 
 @dlt.source(max_table_nesting=0)
@@ -285,13 +275,13 @@ def build_knack_resources(
 ):
     """One resource+transformer pair per Knack object, chained with the pipe operator."""
     resources = []
-    field_mappings, _object_mappings, numeric_fields, default_values = create_app_mappings(kn_app)
+    numeric_fields, default_values = field_cleaning_rules(kn_app)
 
     # Resource and destination names both key off obj.key. Human labels are mutable
     # metadata and cannot safely identify a physical SCD2 table.
-    seen_tables = {}
+    seen_tables = set()
     for obj in kn_app.objects:
-        table_name = destination_table_name(obj.name, obj.key, seen_tables)
+        table_name = destination_table_name(obj.key, seen_tables)
 
         table_resource = get_knack_table_data(
             table_name,
@@ -301,8 +291,8 @@ def build_knack_resources(
             extraction_status=extraction_status,
             label=obj.name,
         )
-        transformer_resource = get_remap_transformer(
-            table_name, obj.key, field_mappings, numeric_fields, default_values
+        transformer_resource = get_cleaning_transformer(
+            table_name, obj.key, numeric_fields, default_values
         )
         resources.append(table_resource | transformer_resource)
 
@@ -323,7 +313,7 @@ def reconcile_scd2_tables(pipeline, kn_app: Application, extraction_status: dict
     the README migration note); they are unreachable from here and are left alone
     rather than guessed at.
     """
-    current_tables = {obj.key: destination_table_name(obj.name, obj.key, {}) for obj in kn_app.objects}
+    current_objects = {obj.key for obj in kn_app.objects}
     retired = []
     schema = pipeline.default_schema
 
@@ -360,7 +350,7 @@ def reconcile_scd2_tables(pipeline, kn_app: Application, extraction_status: dict
                     and status.get("totals")
                     and all(total == 0 for total in status["totals"])
                 )
-                removed_object = object_id not in current_tables
+                removed_object = object_id not in current_objects
                 if not (confirmed_empty or removed_object):
                     continue
 

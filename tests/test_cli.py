@@ -426,11 +426,10 @@ def test_name_flag_pins_every_derived_identifier(tmp_path, monkeypatch):
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     resolved = resolve_destination("some-app-id", "local", None, name="avondale")
-    _, app_identifier, dataset_name, pipeline_name, local_db_path, _ = resolved
-    assert app_identifier == "avondale"
-    assert dataset_name == "avondale"
-    assert pipeline_name == "knack_avondale_pipeline"
-    assert local_db_path.name == "knack_avondale_data.duckdb"
+    assert resolved.identifier == "avondale"
+    assert resolved.pipeline().dataset_name == "avondale"
+    assert resolved.pipeline_name == "knack_avondale_pipeline"
+    assert resolved.db_path.name == "knack_avondale_data.duckdb"
 
 
 def test_omitting_name_keeps_the_derived_identifier(tmp_path, monkeypatch):
@@ -438,7 +437,7 @@ def test_omitting_name_keeps_the_derived_identifier(tmp_path, monkeypatch):
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     resolved = resolve_destination("some-app-id", "local", None, name=None)
-    assert resolved[1] == stable_app_identifier("some-app-id")
+    assert resolved.identifier == stable_app_identifier("some-app-id")
 
 
 @pytest.mark.parametrize("bad", [
