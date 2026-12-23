@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -108,11 +109,11 @@ def validate_warehouse_name(name: str) -> str | None:
     return None
 
 
-def _warehouse_belongs_to(path: Path, name: str, app_id: str) -> bool:
-    """Whether the warehouse file at `path` was synced from `app_id`.
+def _warehouse_belongs_to(path: Path, name: str, app_id: str) -> bool | None:
+    """Whether the warehouse file at `path` was synced from `app_id`; None if unknown.
 
-    Unknown counts as no: warehouses last synced before the catalog recorded an app
-    id, files locked by another process, and files that are not warehouses at all.
+    Unknown means a warehouse last synced before the catalog recorded an app id, or a
+    file that cannot be opened, for example because another process holds it.
     """
     try:
         with duckdb.connect(str(path), read_only=True) as con:
@@ -121,8 +122,10 @@ def _warehouse_belongs_to(path: Path, name: str, app_id: str) -> bool:
                 f"WHERE app_id = ? LIMIT 1",
                 [app_id],
             ).fetchone() is not None
+    except duckdb.CatalogException:
+        return False  # no catalog table, so never a synced warehouse
     except duckdb.Error:
-        return False
+        return None
 
 
 def warn_on_sibling_warehouse(app_id: str, name: str | None, directory: Path) -> str | None:
@@ -136,24 +139,29 @@ def warn_on_sibling_warehouse(app_id: str, name: str | None, directory: Path) ->
     if name is not None and name != derived:
         sibling, label = derived, "derived from the app id"
     elif name is None:
-        # The directory is shared by every app, so a named file only matters if this
-        # app was synced into it.
-        sibling_path = None
+        # The directory is shared by every app, so a file that is known to be another
+        # app's is ignored. An unknown one is still reported: a needless note costs
+        # less than a history split nobody was told about.
+        unknown = None
         for path in sorted(directory.glob("knack_*_data.duckdb")):
             found = path.name[len("knack_"):-len("_data.duckdb")]
-            if (
-                _WAREHOUSE_NAME.match(found)
-                and not _DERIVED_SHAPE.match(found)
-                and _warehouse_belongs_to(path, found, app_id)
-            ):
-                sibling_path = path
-                break
-        if sibling_path is None:
+            if not _WAREHOUSE_NAME.match(found) or _DERIVED_SHAPE.match(found):
+                continue
+            belongs = _warehouse_belongs_to(path, found, app_id)
+            if belongs:
+                return (
+                    f"a named warehouse for this app also exists at {path}. This run uses "
+                    f"the derived name {derived!r}; running without --name (or "
+                    f"KNACK_WAREHOUSE_NAME) splits SCD2 history across two files."
+                )
+            if belongs is None and unknown is None:
+                unknown = path
+        if unknown is None:
             return None
         return (
-            f"a named warehouse also exists at {sibling_path}. This run uses the "
-            f"derived name {derived!r}; if this app usually runs with --name (or "
-            f"KNACK_WAREHOUSE_NAME), running without it splits SCD2 history "
+            f"a named warehouse exists at {unknown}, and it does not say which app it "
+            f"belongs to. If it is this app's, pass --name (or set KNACK_WAREHOUSE_NAME): "
+            f"this run uses the derived name {derived!r}, which would split SCD2 history "
             f"across two files."
         )
     else:
@@ -291,29 +299,85 @@ def _report_label_drift(pipeline) -> None:
         logging.getLogger(__name__).warning(f"Could not check label drift: {e}")
 
 
-def finish_pending_load(pipeline) -> None:
-    """Load whatever an earlier, failed run left behind.
+@contextmanager
+def exclusive_run(pipeline):
+    """Allow one sync per pipeline at a time on this machine.
+
+    Without it a second run sees the first one's package as a leftover and loads it
+    again, or discards it. The operating system drops the lock when the process ends,
+    however it ends, so a crash cannot leave the pipeline blocked.
+    """
+    path = Path(pipeline.pipelines_dir) / f".{pipeline.pipeline_name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            console.print(
+                f"[bold red]Error:[/bold red] another sync of {pipeline.pipeline_name} is "
+                f"already running. Nothing was changed."
+            )
+            raise typer.Exit(code=1) from None
+        yield
+
+
+def _warehouse_marker(pipeline) -> Path:
+    """The file recording which warehouse this pipeline last loaded into.
+
+    Beside dlt's own state, not in it: dlt resets that state when it is pointed at a new,
+    empty destination.
+    """
+    return Path(pipeline.pipelines_dir) / f".{pipeline.pipeline_name}.warehouse"
+
+
+def finish_pending_load(pipeline, warehouse: str, discard: bool = False) -> None:
+    """Deal with whatever an earlier, failed run left behind.
 
     dlt's `run(data)` loads leftover packages and then returns without extracting
     `data`, so a single failed load would make the next sync exit 0 having synced
-    nothing. Finishing them first leaves the real run with nothing in its way. If they
-    still cannot load this raises, which is right: every later run would hit them too.
+    nothing. They are loaded rather than dropped because they can hold record versions
+    Knack no longer has.
+
+    dlt keeps leftovers by pipeline name only, and would load one warehouse's data into
+    another after a change of --db-path or --destination. `warehouse` is recorded on
+    every run so that is refused instead.
     """
-    if not pipeline.has_pending_data:
-        return
-    console.print(
-        "[bold yellow]Note:[/bold yellow] an earlier run did not finish loading. "
-        "Completing it before this sync."
-    )
-    try:
-        pipeline.run()
-    except Exception:
-        console.print(
-            f"[bold red]Error:[/bold red] the unfinished load failed again, so nothing new "
-            f"was synced. If it can never succeed, discard it with "
-            f"`dlt pipeline {pipeline.pipeline_name} drop-pending-packages` and re-run."
-        )
-        raise
+    marker = _warehouse_marker(pipeline)
+    if pipeline.has_pending_data:
+        if discard:
+            pipeline.abort_packages()
+            console.print("[bold yellow]Note:[/bold yellow] discarded an unfinished load.")
+        else:
+            # No marker: the leftovers are from a release that did not write one.
+            owner = marker.read_text() if marker.exists() else None
+            if owner is not None and owner != warehouse:
+                console.print(
+                    f"[bold red]Error:[/bold red] an earlier run into {owner} did not finish "
+                    f"loading, and this run is for {warehouse}. Sync {owner} first, or "
+                    f"re-run with --discard-pending to drop the unfinished load."
+                )
+                raise typer.Exit(code=1)
+            console.print(
+                "[bold yellow]Note:[/bold yellow] an earlier run did not finish loading. "
+                "Completing it before this sync."
+            )
+            try:
+                pipeline.run()
+            except Exception:
+                console.print(
+                    "[bold red]Error:[/bold red] the unfinished load failed again, so nothing "
+                    "new was synced. If it can never succeed, re-run with --discard-pending."
+                )
+                raise
+    marker.write_text(warehouse)
 
 
 def schema_catalog_rows(kn_app, app_id: str):
@@ -418,6 +482,12 @@ def run_pipeline(
              "as does a short batch. An object that fails partway "
              "through still aborts: a partial batch would retire live SCD2 rows.",
     ),
+    discard_pending: bool = typer.Option(
+        False,
+        "--discard-pending",
+        help="Drop a load that an earlier run could not finish, instead of completing it "
+             "first. Record versions only that load captured are lost.",
+    ),
 ):
     """Run the ELT pipeline for a Knack application."""
     final_app_id, final_name = resolve_options(app_id, destination, db_path, name)
@@ -462,48 +532,49 @@ def run_pipeline(
     dlt.config["truncate_staging_dataset"] = True
 
     knack_dlt_pipeline = warehouse.pipeline()
-    finish_pending_load(knack_dlt_pipeline)
+    with exclusive_run(knack_dlt_pipeline):
+        finish_pending_load(knack_dlt_pipeline, warehouse.label, discard=discard_pending)
 
-    client = create_rest_client(app_id=final_app_id, api_key=final_api_key)
-    extraction_status = {}
-    load_info = knack_dlt_pipeline.run(
-        build_knack_resources(
-            kn_app,
-            client,
-            skip_unreadable=skip_unreadable,
-            extraction_status=extraction_status,
+        client = create_rest_client(app_id=final_app_id, api_key=final_api_key)
+        extraction_status = {}
+        load_info = knack_dlt_pipeline.run(
+            build_knack_resources(
+                kn_app,
+                client,
+                skip_unreadable=skip_unreadable,
+                extraction_status=extraction_status,
+            )
         )
-    )
-    data_trace = knack_dlt_pipeline.last_trace
+        data_trace = knack_dlt_pipeline.last_trace
 
-    reconcile_scd2_tables(knack_dlt_pipeline, kn_app, extraction_status)
+        reconcile_scd2_tables(knack_dlt_pipeline, kn_app, extraction_status)
 
-    console.print(load_info)
-    console.print(f"Elapsed: {(load_info.finished_at - load_info.started_at).in_words()}")
+        console.print(load_info)
+        console.print(f"Elapsed: {(load_info.finished_at - load_info.started_at).in_words()}")
 
-    # Physical tables/columns use immutable keys. Keep the current labels beside
-    # them so analysts can discover the schema without making labels identifiers.
-    object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
-    replace_catalog(knack_dlt_pipeline, OBJECT_CATALOG, object_catalog)
-    replace_catalog(knack_dlt_pipeline, FIELD_CATALOG, field_catalog)
+        # Physical tables/columns use immutable keys. Keep the current labels beside
+        # them so analysts can discover the schema without making labels identifiers.
+        object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
+        replace_catalog(knack_dlt_pipeline, OBJECT_CATALOG, object_catalog)
+        replace_catalog(knack_dlt_pipeline, FIELD_CATALOG, field_catalog)
 
-    # Keep the data run's own bookkeeping alongside the data. Capture the trace
-    # before loading these bookkeeping rows so `_trace` describes the actual sync.
-    #
-    # Dispositions are stated rather than inherited, because the two differ. A
-    # load_info row is one row per sync and is the audit trail you query for when the
-    # warehouse last moved, so it appends. A trace normalizes into 19 tables, several
-    # of which grow per run - `_trace__steps__step_info__load_packages__tables__columns`
-    # is one row per column per table per sync - so keeping every historical trace
-    # costs more than it is worth. Only the last run's detail is kept.
-    knack_dlt_pipeline.run([load_info], table_name="_load_info", write_disposition="append")
-    knack_dlt_pipeline.run([data_trace], table_name="_trace", write_disposition="replace")
+        # Keep the data run's own bookkeeping alongside the data. Capture the trace
+        # before loading these bookkeeping rows so `_trace` describes the actual sync.
+        #
+        # Dispositions are stated rather than inherited, because the two differ. A
+        # load_info row is one row per sync and is the audit trail you query for when the
+        # warehouse last moved, so it appends. A trace normalizes into 19 tables, several
+        # of which grow per run - `_trace__steps__step_info__load_packages__tables__columns`
+        # is one row per column per table per sync - so keeping every historical trace
+        # costs more than it is worth. Only the last run's detail is kept.
+        knack_dlt_pipeline.run([load_info], table_name="_load_info", write_disposition="append")
+        knack_dlt_pipeline.run([data_trace], table_name="_trace", write_disposition="replace")
 
-    # Detected, not prevented. A label edit in the Knack builder must never move a
-    # warehouse name on its own - a dashboard should break when someone chose it to,
-    # not because a form was edited on a Tuesday. This can never change the exit
-    # code: a successful load that cannot be described is still a successful load.
-    _report_label_drift(knack_dlt_pipeline)
+        # Detected, not prevented. A label edit in the Knack builder must never move a
+        # warehouse name on its own - a dashboard should break when someone chose it to,
+        # not because a form was edited on a Tuesday. This can never change the exit
+        # code: a successful load that cannot be described is still a successful load.
+        _report_label_drift(knack_dlt_pipeline)
 
 
 @cli.command()

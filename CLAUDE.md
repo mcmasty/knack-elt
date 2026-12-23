@@ -116,7 +116,8 @@ reads the warehouse.
   column yet (dlt creates a column only once a value has arrived) is omitted from the view
   rather than emitted as a reference that would fail it.
 - `variant_columns()`: when a field changes type in Knack, dlt puts later values in
-  `field_N__v_<type>`. Views COALESCE those with the base column, as text. A new variant leaves
+  `field_N__v_<type>`. Views COALESCE those with the base column: natively when all are
+  numeric (casting numbers to text breaks sums and sorting), as text otherwise. A new variant leaves
   the view's column list unchanged, so drift also checks that the stored SQL mentions each one.
 - `view_columns()`: how drift is detected — a view's **column list**, read from
   `duckdb_columns()`, never the stored SQL. DuckDB rewrites a view's definition on save
@@ -175,7 +176,9 @@ Duplicate, renamed and non-Latin labels cannot change or collide with physical t
 
 **Leftover packages.** `pipeline.run(data)` loads whatever an earlier failed run left pending and
 then returns *without extracting `data`*, exiting 0. `finish_pending_load()` clears them before
-the sync; do not remove it or move it after the data run.
+the sync; do not remove it or move it after the data run. dlt files them by pipeline name alone, so
+the function records which warehouse each run is for and refuses to load leftovers into another.
+`exclusive_run()` must wrap both: a second process would take a live run's package for a leftover.
 
 After a successful load, `reconcile_scd2_tables()` explicitly closes live rows for objects that
 reported zero records or disappeared from metadata. It is scoped to the pipeline's own
