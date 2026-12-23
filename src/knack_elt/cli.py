@@ -2,8 +2,10 @@ import logging
 import os
 import re
 import sys
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, NoReturn
 
 import dlt
 import duckdb
@@ -20,7 +22,10 @@ from knack_elt.knack_dlt import (
     reconcile_scd2_tables,
 )
 from knack_elt.labels import (
+    FIELD_CATALOG,
+    OBJECT_CATALOG,
     LabelNameCollision,
+    LabelViewPlan,
     MissingCatalogs,
     apply_label_views,
     labels_schema_name,
@@ -163,43 +168,93 @@ def warn_on_sibling_warehouse(app_id: str, name: str | None, directory: Path) ->
     return None
 
 
+@dataclass(frozen=True)
+class Warehouse:
+    """Where one app's data lives. Both commands build it with `resolve_destination`."""
+
+    destination: Any
+    identifier: str  # also the dataset name
+    pipeline_name: str
+    db_path: Path | None  # None for MotherDuck
+    label: str
+
+    def pipeline(self):
+        return dlt.pipeline(
+            pipeline_name=self.pipeline_name,
+            dataset_name=self.identifier,
+            dev_mode=False,
+            destination=self.destination,
+        )
+
+
 def resolve_destination(app_id: str, destination: str, db_path: Path | None,
-                        name: str | None = None):
-    """The dlt destination, dataset, pipeline name and warehouse identifiers both
-    commands share.
+                        name: str | None = None) -> Warehouse:
+    """The warehouse both commands share.
 
-    Extracted so `refresh-views` cannot drift from `run-pipeline`: two commands
+    One function so `refresh-views` cannot drift from `run-pipeline`: two commands
     deriving the same warehouse two different ways is how a rename ends up applied
-    to the wrong file. Callers must validate `--destination motherduck` needs
-    `motherduck_api_key` *before* calling this - the token is embedded in the
-    connection string built here.
+    to the wrong file. Call `resolve_options` first - the MotherDuck token it checks
+    for is embedded in the connection string built here.
     """
-    app_identifier = name or stable_app_identifier(app_id)
-    dest_db_name = f"knack_{app_identifier}_data"
-    dlt_pipeline_name = f"knack_{app_identifier}_pipeline"
-    dataset_name = app_identifier
-
+    identifier = name or stable_app_identifier(app_id)
+    database = f"knack_{identifier}_data"
     if destination == "local":
-        local_db_path = (db_path or default_db_dir() / f"{dest_db_name}.duckdb").resolve()
+        local_db_path = (db_path or default_db_dir() / f"{database}.duckdb").resolve()
         dlt_destination = dlt.destinations.duckdb(str(local_db_path))
-        destination_label = str(local_db_path)
+        label = str(local_db_path)
     else:
         local_db_path = None
         dlt_destination = dlt.destinations.motherduck(
-            f"md:///{dest_db_name}?token={settings.motherduck_api_key}"
+            f"md:///{database}?token={settings.motherduck_api_key}"
         )
-        destination_label = f"MotherDuck md:///{dest_db_name}"
-
-    return (
-        dlt_destination, app_identifier, dataset_name, dlt_pipeline_name,
-        local_db_path, destination_label,
+        label = f"MotherDuck md:///{database}"
+    return Warehouse(
+        destination=dlt_destination,
+        identifier=identifier,
+        pipeline_name=f"knack_{identifier}_pipeline",
+        db_path=local_db_path,
+        label=label,
     )
+
+
+def fail(message: str) -> NoReturn:
+    console.print(f"[bold red]Error:[/bold red] {message}")
+    raise typer.Exit(code=1)
+
+
+def resolve_options(app_id: str | None, destination: str, db_path: Path | None,
+                    name: str | None) -> tuple[str, str | None]:
+    """The app id and warehouse name to use, or exit with the reason they are unusable."""
+    app_id = app_id or settings.knack_app_id
+    name = resolve_warehouse_name(name)
+    if not app_id:
+        fail("app_id is required. Provide it via --app-id option or set KNACK_APP_ID environment variable.")
+    if name is not None and (reason := validate_warehouse_name(name)):
+        fail(reason)
+    if destination not in ("local", "motherduck"):
+        fail(f"unknown destination {destination!r}; expected 'local' or 'motherduck'.")
+    if destination == "motherduck" and db_path is not None:
+        fail("--db-path only applies to --destination local.")
+    if destination == "motherduck" and not settings.motherduck_api_key:
+        fail("--destination motherduck requires motherduck_api_key in the environment or .env.")
+    return app_id, name
 
 
 def _stdin_is_tty() -> bool:
     """A seam: Typer's CliRunner substitutes its own stdin stream during `invoke`,
     so tests patch this function rather than `sys.stdin.isatty` directly."""
     return sys.stdin.isatty()
+
+
+def print_plan_changes(plan: LabelViewPlan) -> None:
+    for old, new, object_key in plan.renamed:
+        console.print(f"  ~ {old!r} -> {new!r}  ({object_key})")
+    for name, reason in plan.changed:
+        console.print(f"  * {name!r} {reason}")
+    for name in plan.created:
+        console.print(f"  + {name!r}")
+    for name in plan.dropped:
+        console.print(f"  - {name!r}")
 
 
 def _report_label_drift(pipeline) -> None:
@@ -228,14 +283,7 @@ def _report_label_drift(pipeline) -> None:
             return
 
         console.print(f"\n[bold yellow]Label drift[/bold yellow] in {drift.labels_schema}:")
-        for old, new, object_key in drift.renamed:
-            console.print(f"  ~ {old!r} -> {new!r}  ({object_key})")
-        for name, reason in drift.changed:
-            console.print(f"  * {name!r} {reason}")
-        for name in drift.created:
-            console.print(f"  + {name!r}")
-        for name in drift.dropped:
-            console.print(f"  - {name!r}")
+        print_plan_changes(drift)
         console.print("Run `knack-elt refresh-views` to update the view layer.")
     except MissingCatalogs:
         pass
@@ -290,6 +338,16 @@ def schema_catalog_rows(kn_app, app_id: str):
         for field in obj.fields
     ]
     return objects, fields
+
+
+def replace_catalog(pipeline, table_name: str, rows: list[dict]) -> None:
+    """Make a catalog table hold exactly `rows`. dlt creates no load job for an empty
+    list, so an app with nothing left in it needs an explicit truncate."""
+    if rows:
+        pipeline.run(rows, table_name=table_name, write_disposition="replace")
+    elif table_name in pipeline.default_schema.tables:
+        with pipeline.sql_client() as sql_client:
+            sql_client.truncate_tables(table_name)
 
 
 def version_callback(value: bool):
@@ -362,42 +420,19 @@ def run_pipeline(
     ),
 ):
     """Run the ELT pipeline for a Knack application."""
-    final_app_id = app_id or settings.knack_app_id
+    final_app_id, final_name = resolve_options(app_id, destination, db_path, name)
     final_api_key = api_key or settings.knack_api_key
-    final_name = resolve_warehouse_name(name)
-
-    if not final_app_id:
-        console.print("[bold red]Error:[/bold red] app_id is required. Provide it via --app-id option or set KNACK_APP_ID environment variable.")
-        raise typer.Exit(code=1)
-
     if not final_api_key:
-        console.print("[bold red]Error:[/bold red] a Knack REST API key is required to read records. Provide it via --api-key or set KNACK_API_KEY.")
-        raise typer.Exit(code=1)
-
-    if final_name is not None and (reason := validate_warehouse_name(final_name)):
-        console.print(f"[bold red]Error:[/bold red] {reason}")
-        raise typer.Exit(code=1)
-
-    if destination not in ("local", "motherduck"):
-        console.print(f"[bold red]Error:[/bold red] unknown destination {destination!r}; expected 'local' or 'motherduck'.")
-        raise typer.Exit(code=1)
-
-    if destination == "motherduck" and db_path is not None:
-        console.print("[bold red]Error:[/bold red] --db-path only applies to --destination local.")
-        raise typer.Exit(code=1)
-
-    if destination == "motherduck" and not settings.motherduck_api_key:
-        console.print("[bold red]Error:[/bold red] --destination motherduck requires motherduck_api_key in the environment or .env.")
-        raise typer.Exit(code=1)
+        fail("a Knack REST API key is required to read records. Provide it via --api-key or set KNACK_API_KEY.")
 
     kn_app = load_app_metadata(app_id=final_app_id, refresh=refresh_metadata).application
 
     # App slugs are editable display metadata. All physical identities derive from
     # the immutable application id so a URL rename cannot split SCD2 history.
-    dlt_destination, app_identifier, dataset_name, dlt_pipeline_name, local_db_path, \
-        destination_label = resolve_destination(final_app_id, destination, db_path, name=final_name)
+    warehouse = resolve_destination(final_app_id, destination, db_path, name=final_name)
 
-    if destination == "local":
+    if warehouse.db_path is not None:
+        local_db_path = warehouse.db_path
         local_db_path.parent.mkdir(parents=True, exist_ok=True)
         legacy_path = legacy_db_path(kn_app.slug, local_db_path.parent)
         if legacy_path != local_db_path and legacy_path.exists():
@@ -416,23 +451,17 @@ def run_pipeline(
     summary.add_column(style="cyan bold")
     summary.add_row("App", f"{kn_app.name} ({final_app_id})")
     summary.add_row("Slug", kn_app.slug)
-    summary.add_row("Stable ID", app_identifier)
+    summary.add_row("Stable ID", warehouse.identifier)
     summary.add_row("Objects", str(len(kn_app.objects)))
-    summary.add_row("Destination", destination_label)
-    summary.add_row("Dataset", dataset_name)
-    summary.add_row("dlt pipeline", dlt_pipeline_name)
+    summary.add_row("Destination", warehouse.label)
+    summary.add_row("Dataset", warehouse.identifier)
+    summary.add_row("dlt pipeline", warehouse.pipeline_name)
     console.print(summary)
 
     dlt.config["load.workers"] = 3
     dlt.config["truncate_staging_dataset"] = True
 
-    knack_dlt_pipeline = dlt.pipeline(
-        pipeline_name=dlt_pipeline_name,
-        dataset_name=dataset_name,
-        dev_mode=False,
-        destination=dlt_destination,
-    )
-
+    knack_dlt_pipeline = warehouse.pipeline()
     finish_pending_load(knack_dlt_pipeline)
 
     client = create_rest_client(app_id=final_app_id, api_key=final_api_key)
@@ -455,20 +484,8 @@ def run_pipeline(
     # Physical tables/columns use immutable keys. Keep the current labels beside
     # them so analysts can discover the schema without making labels identifiers.
     object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
-    if object_catalog:
-        knack_dlt_pipeline.run(
-            object_catalog, table_name="_kn_object_catalog", write_disposition="replace"
-        )
-    elif "_kn_object_catalog" in knack_dlt_pipeline.default_schema.tables:
-        with knack_dlt_pipeline.sql_client() as sql_client:
-            sql_client.truncate_tables("_kn_object_catalog")
-    if field_catalog:
-        knack_dlt_pipeline.run(
-            field_catalog, table_name="_kn_field_catalog", write_disposition="replace"
-        )
-    elif "_kn_field_catalog" in knack_dlt_pipeline.default_schema.tables:
-        with knack_dlt_pipeline.sql_client() as sql_client:
-            sql_client.truncate_tables("_kn_field_catalog")
+    replace_catalog(knack_dlt_pipeline, OBJECT_CATALOG, object_catalog)
+    replace_catalog(knack_dlt_pipeline, FIELD_CATALOG, field_catalog)
 
     # Keep the data run's own bookkeeping alongside the data. Capture the trace
     # before loading these bookkeeping rows so `_trace` describes the actual sync.
@@ -527,56 +544,17 @@ def refresh_views(
     Reads the catalogs already in the warehouse - no Knack API key, no network. The
     views reflect labels as of the last sync, not as of right now.
     """
-    final_app_id = app_id or settings.knack_app_id
-    final_name = resolve_warehouse_name(name)
-    if not final_app_id:
-        console.print(
-            "[bold red]Error:[/bold red] app_id is required. Provide it via "
-            "--app-id option or set KNACK_APP_ID environment variable."
-        )
-        raise typer.Exit(code=1)
-
-    if final_name is not None and (reason := validate_warehouse_name(final_name)):
-        console.print(f"[bold red]Error:[/bold red] {reason}")
-        raise typer.Exit(code=1)
-
-    if destination not in ("local", "motherduck"):
-        console.print(
-            f"[bold red]Error:[/bold red] unknown destination {destination!r}; "
-            f"expected 'local' or 'motherduck'."
-        )
-        raise typer.Exit(code=1)
-
-    if destination == "motherduck" and db_path is not None:
-        console.print(
-            "[bold red]Error:[/bold red] --db-path only applies to --destination local."
-        )
-        raise typer.Exit(code=1)
-
-    if destination == "motherduck" and not settings.motherduck_api_key:
-        console.print(
-            "[bold red]Error:[/bold red] --destination motherduck requires "
-            "motherduck_api_key in the environment or .env."
-        )
-        raise typer.Exit(code=1)
-
-    dlt_destination, _app_identifier, dataset_name, dlt_pipeline_name, local_db_path, \
-        destination_label = resolve_destination(final_app_id, destination, db_path, name=final_name)
+    final_app_id, final_name = resolve_options(app_id, destination, db_path, name)
+    warehouse = resolve_destination(final_app_id, destination, db_path, name=final_name)
 
     # Connecting would create the file, leaving an empty warehouse at a mistyped path.
-    if local_db_path is not None and not local_db_path.exists():
-        console.print(
-            f"[bold red]Error:[/bold red] no warehouse at {local_db_path}. Run "
-            f"`knack-elt run-pipeline` first, or check --db-path and --name."
+    if warehouse.db_path is not None and not warehouse.db_path.exists():
+        fail(
+            f"no warehouse at {warehouse.db_path}. Run `knack-elt run-pipeline` first, "
+            f"or check --db-path and --name."
         )
-        raise typer.Exit(code=1)
 
-    pipeline = dlt.pipeline(
-        pipeline_name=dlt_pipeline_name,
-        dataset_name=dataset_name,
-        dev_mode=False,
-        destination=dlt_destination,
-    )
+    pipeline = warehouse.pipeline()
 
     try:
         plan = plan_label_views(pipeline)
@@ -584,15 +562,8 @@ def refresh_views(
         console.print(f"[bold red]Error:[/bold red] {e}")
         raise typer.Exit(code=1) from e
 
-    console.print(f"Plan for {plan.labels_schema} ({destination_label}):")
-    for old, new, object_key in plan.renamed:
-        console.print(f"  ~ {old!r} -> {new!r}  ({object_key})")
-    for name, reason in plan.changed:
-        console.print(f"  * {name!r} {reason}")
-    for name in plan.created:
-        console.print(f"  + {name!r}")
-    for name in plan.dropped:
-        console.print(f"  - {name!r}")
+    console.print(f"Plan for {plan.labels_schema} ({warehouse.label}):")
+    print_plan_changes(plan)
     for object_key, reason in plan.skipped:
         console.print(f"  ! {object_key} skipped, {reason}")
 

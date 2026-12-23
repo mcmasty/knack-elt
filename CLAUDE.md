@@ -65,9 +65,9 @@ The CLI validates that an app id and API key are present before doing any work.
 1. **Metadata**: `load_app_metadata(app_id=...)` returns a validated knack-sleuth `Application`
 2. **Extract**: `create_rest_client(app_id, api_key)` builds a `RESTClient`; one dlt resource per
    Knack object pages records at 1000/page in `format=raw`
-3. **Map**: `create_app_mappings()` keeps immutable Knack field keys as physical columns
-4. **Transform**: one dlt transformer per object cleans values, then remaps keys
-5. **Load**: merge with the SCD2 strategy, keyed on `record_id`
+3. **Transform**: one dlt transformer per object cleans values; Knack field keys are already the
+   physical column names, so nothing is remapped
+4. **Load**: merge with the SCD2 strategy, keyed on `record_id`
 
 The app id and API key are threaded from the CLI all the way into the record client. Do not
 reintroduce reads of `settings.*` inside `knack_dlt.py` — that is how metadata and records
@@ -80,8 +80,8 @@ previously ended up pointing at different apps.
   `@dlt.source(max_table_nesting=0)`
   yielding one `resource | transformer` pair per Knack object
 - `get_knack_table_data()`: dlt resource factory; resource named `table_{object_key}`
-- `get_remap_transformer()`: dlt transformer factory; resource named `remap_{object_key}`,
-  destination table set via `table_name=`
+- `get_cleaning_transformer()`: dlt transformer factory; destination table set via `table_name=`.
+  The resource is still named `remap_{object_key}`, because existing warehouses record that name
 - `LINEAGE_TABLE_NAME` / `LINEAGE_OBJECT_ID` (`_kn_table_name`, `_kn_object_id`): stamped on every
   row. Underscore-prefixed on purpose; user fields remain under `field_N` keys.
 - `RECORD_KEY` (`record_id`): the merge key. Knack's row id arrives as the payload's top-level
@@ -91,10 +91,9 @@ previously ended up pointing at different apps.
   `MalformedRecord`: skipping it would shrink the batch, and when the envelope omits
   `total_records` the shortfall check cannot catch what the skip removed.
 
-**mapping.py** — field cleaning metadata and stable mapping
-- `create_app_mappings(app_metadata: Application)`: takes a knack-sleuth `Application` (not raw
-  API JSON) and returns `field_mappings` (object_id → field_key → field_key), `object_mappings`,
-  `numeric_fields`, `default_values`
+**mapping.py** — field cleaning metadata
+- `field_cleaning_rules(app_metadata: Application)`: takes a knack-sleuth `Application` (not raw
+  API JSON) and returns `numeric_fields` and `default_values`, both keyed on Knack field key
 - Labels are deliberately not physical identifiers. This prevents label renames and collisions
   with top-level Knack user-system keys such as `account_status` from dropping data.
 - `NUMERIC_FIELD_TYPES` drives empty-string→NULL cleaning: `number`, `currency`, `link`,
@@ -156,9 +155,8 @@ the default. The label catalogs replace.
 both resource and transformer. `columns={RECORD_KEY: {"merge_key": False}}` works around a suspected
 dlt bug.
 
-**Cleaning order**: cleaning runs **before** the remap, so `numeric_fields` and `default_values`
-are keyed on raw Knack field keys *only*. Do not re-register them under the slug or raw name —
-those entries can never match a row. There is deliberately no JSON-string cleaning: `format=raw`
+**Cleaning**: `numeric_fields` and `default_values` are keyed on Knack field keys *only*. Do not
+register them under a slug or label — those can never match a row. There is deliberately no JSON-string cleaning: `format=raw`
 returns rich fields as dicts and `max_table_nesting=0` leaves dlt to serialise them.
 
 **Stable table names**: `destination_table_name()` always returns the immutable object key.
@@ -217,7 +215,8 @@ Known source limitation, documented in the README:
 
 ## Testing
 
-Three offline suites, none of which touches the network or needs credentials.
+Three offline suites, none of which touches the network or needs credentials. `conftest.py` points
+`DLT_DATA_DIR` at a temporary folder, so runs do not share state with each other or with `~/.dlt`.
 
 `tests/test_cli.py` covers the CLI surface with Typer's `CliRunner` — the argument and
 destination validation a user actually hits, plus a test pinning that all of it happens before
