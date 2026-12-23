@@ -27,12 +27,5 @@ jobs:
           # Pinned: `uv audit` is a preview command and may change between releases.
           version: "0.14.0"
 
-      # The orjson advisories (it comes in through dlt) have no fixed release yet. Each
-      # one starts failing this job as soon as a fix exists.
       - name: uv audit
-        run: >
-          uv audit --locked --preview-features audit-command
-          --ignore-until-fixed PYSEC-2026-4403
-          --ignore-until-fixed PYSEC-2026-4404
-          --ignore-until-fixed PYSEC-2026-4405
-          --ignore-until-fixed PYSEC-2026-4406
+        run: uv audit --locked --preview-features audit-command
