@@ -512,6 +512,47 @@ def test_missing_total_records_skips_the_check(tmp_path):
     con.close()
 
 
+class PagedClient(FakeClient):
+    """Several pages for one object, each reporting the same total."""
+
+    def __init__(self, pages, total):
+        self.page_rows, self.total = pages, total
+
+    def paginate(self, url, params=None):
+        for rows in self.page_rows:
+            yield _PageWithResponse(rows, self.total)
+
+
+def test_a_record_read_twice_becomes_one_live_row(tmp_path):
+    """The SCD2 merge does not dedupe within a batch, even on identical rows."""
+    client = PagedClient([
+        [{"id": "1", "field_1": "a"}, {"id": "2", "field_1": "b"}],
+        [{"id": "2", "field_1": "b"}, {"id": "1", "field_1": "edited mid-read"}],
+    ], total=2)
+    con = load(_one_object_app(), client, tmp_path / "t.duckdb")
+    assert con.execute(
+        "select record_id, field_1 from fresh_app.object_1 order by record_id"
+    ).fetchall() == [("1", "a"), ("2", "b")]
+    con.close()
+
+
+def test_a_repeated_record_does_not_hide_a_missed_one(tmp_path):
+    """Three rows arrive and Knack says three, but record 3 never did."""
+    client = PagedClient([
+        [{"id": "1", "field_1": "a"}, {"id": "2", "field_1": "b"}],
+        [{"id": "1", "field_1": "a"}],
+    ], total=3)
+    with pytest.raises(PipelineStepFailed, match="2 distinct records"):
+        load(_one_object_app(), client, tmp_path / "t.duckdb")
+
+
+def test_log_messages_name_the_object_by_its_label(tmp_path, caplog):
+    app = make_app([make_object("object_1", "Customers", [("field_1", "X", "short_text")])])
+    with caplog.at_level("INFO"):
+        load(app, FakeClient({"object_1": [{"id": "1"}]}), tmp_path / "t.duckdb").close()
+    assert any("Customers (object_1)" in r.message for r in caplog.records)
+
+
 def test_genuinely_empty_object_is_consistent(tmp_path):
     """Zero fetched and zero reported agree, so this is not a shortfall."""
     load(_one_object_app(), CountingClient({"object_1": []}, {"object_1": 0}),
@@ -761,7 +802,9 @@ def test_stable_app_identifier_depends_on_app_id_not_slug():
     assert stable_app_identifier("app/id") != stable_app_identifier("app-id")
     assert stable_app_identifier("123").startswith("app_")
 
-    objects, fields = schema_catalog_rows(_one_object_app())
-    assert objects == [{"object_id": "object_1", "object_name": "A", "table_name": "object_1"}]
+    objects, fields = schema_catalog_rows(_one_object_app(), "app/id")
+    assert objects == [{
+        "app_id": "app/id", "object_id": "object_1", "object_name": "A", "table_name": "object_1",
+    }]
     assert fields[0]["column_name"] == "field_1"
     assert fields[0]["field_name"] == "X"

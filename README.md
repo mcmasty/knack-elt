@@ -212,6 +212,10 @@ in `_kn_object_catalog` and `_kn_field_catalog`. Two views per object:
   records the warehouse exists to keep, so the history form keeps them visible under a name that
   says what they are.
 
+If a field changes type in Knack, dlt keeps the later values in a second column
+(`field_1__v_text` beside `field_1`). The views combine the two, as text, so run `refresh-views`
+again after a type change; `run-pipeline` reports when that is needed.
+
 The layer is views only: it never renames or restructures anything under `object_N` / `field_N`,
 it just reads from it.
 
@@ -253,7 +257,8 @@ something else is how one app ends up with two warehouses.
 **Once chosen, use it every run** — put it in `.env` rather than typing it. A run with the
 name and a run without it write to two different warehouses, silently splitting a record's
 SCD2 history. On local runs the CLI prints a note when it sees a warehouse under this app's
-other naming sitting beside the one it is using.
+other naming sitting beside the one it is using. A named warehouse is recognised by the app id
+recorded in its `_kn_object_catalog`, so it must have been synced once by a release that writes it.
 
 ### Other flags
 

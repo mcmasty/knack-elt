@@ -481,7 +481,14 @@ def test_refresh_views_accepts_the_same_name(tmp_path):
                                  "--name", "avondale",
                                  "--db-path", str(tmp_path / "none.duckdb"), "--yes"])
     assert result.exit_code == 1
-    assert "No label catalogs" in result.output
+    assert "no warehouse at" in result.output
+
+
+def test_refresh_views_does_not_create_a_warehouse_at_a_mistyped_path(tmp_path):
+    typo = tmp_path / "nowhere" / "typo.duckdb"
+    result = runner.invoke(cli, ["refresh-views", "--app-id", "a", "--db-path", str(typo)])
+    assert result.exit_code == 1
+    assert not typo.parent.exists()
 
 
 def test_mixed_usage_warns_when_the_derived_warehouse_also_exists(tmp_path, monkeypatch):
@@ -498,9 +505,24 @@ def test_mixed_usage_warns_when_the_derived_warehouse_also_exists(tmp_path, monk
     warning = warn_on_sibling_warehouse("some-app-id", "avondale", base)
     assert warning is not None and derived in warning
 
-    (base / "knack_avondale_data.duckdb").touch()
+    with duckdb.connect(str(base / "knack_avondale_data.duckdb")) as con:
+        con.execute("create schema avondale")
+        con.execute("create table avondale._kn_object_catalog as select 'some-app-id' as app_id")
     warning = warn_on_sibling_warehouse("some-app-id", None, base)
     assert warning is not None and "avondale" in warning
+    # The directory is shared: another app's named warehouse is not this app's problem.
+    assert warn_on_sibling_warehouse("other-app-id", None, base) is None
+
+
+def test_named_warehouse_that_cannot_be_attributed_does_not_warn(tmp_path):
+    from knack_elt.cli import warn_on_sibling_warehouse
+
+    (tmp_path / "knack_empty_data.duckdb").touch()
+    (tmp_path / "knack_garbage_data.duckdb").write_text("not a database")
+    with duckdb.connect(str(tmp_path / "knack_older_data.duckdb")) as con:
+        con.execute("create schema older")
+        con.execute("create table older._kn_object_catalog (object_id varchar)")
+    assert warn_on_sibling_warehouse("some-app-id", None, tmp_path) is None
 
 
 def test_no_warning_when_only_one_warehouse_exists(tmp_path):
@@ -510,3 +532,81 @@ def test_no_warning_when_only_one_warehouse_exists(tmp_path):
     base.mkdir(parents=True)
     (base / "knack_avondale_data.duckdb").touch()
     assert warn_on_sibling_warehouse("some-app-id", "avondale", base) is None
+
+
+def _run_pipeline(monkeypatch, db_path, app_id, rows, *args, field_type="short_text"):
+    """A real `run-pipeline` against synthetic metadata and records."""
+    from types import SimpleNamespace
+
+    from test_pipeline_offline import FakeClient, make_app, make_object
+
+    import knack_elt.cli as cli_module
+
+    app = make_app([make_object("object_1", "Customers", [("field_1", "Name", field_type)])])
+    monkeypatch.setattr(cli_module, "load_app_metadata",
+                        lambda app_id, refresh=False: SimpleNamespace(application=app))
+    monkeypatch.setattr(cli_module, "create_rest_client",
+                        lambda app_id, api_key: FakeClient({"object_1": rows}))
+    return runner.invoke(cli, ["run-pipeline", "--app-id", app_id, "--api-key", "k",
+                               "--db-path", str(db_path), *args])
+
+
+def test_a_leftover_load_does_not_swallow_the_next_sync(tmp_path, monkeypatch):
+    """dlt's run() loads leftovers and ignores the data it was given. Left alone, a
+    failed bookkeeping write makes the next sync exit 0 having synced nothing."""
+    import knack_elt.cli as cli_module
+
+    db_path, app_id = tmp_path / "w.duckdb", "cli-pending-1"
+    first = _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "old"}])
+    assert first.exit_code == 0, first.output
+
+    identifier = cli_module.stable_app_identifier(app_id)
+    leftover = dlt.pipeline(f"knack_{identifier}_pipeline", dataset_name=identifier,
+                            destination=dlt.destinations.duckdb(str(db_path)))
+    leftover.extract([{"x": 1}], table_name="_trace", write_disposition="replace")
+    leftover.normalize()
+    assert leftover.has_pending_data
+
+    second = _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "new"}])
+    assert second.exit_code == 0, second.output
+    assert "did not finish loading" in second.output
+    with duckdb.connect(str(db_path)) as con:
+        live = con.execute(f'select field_1 from "{identifier}".object_1 '
+                           f"where _dlt_valid_to is null").fetchall()
+    assert live == [("new",)]
+
+
+def test_a_leftover_load_that_fails_again_stops_the_sync(capsys):
+    from knack_elt.cli import finish_pending_load
+
+    class Stuck:
+        has_pending_data, pipeline_name = True, "knack_x_pipeline"
+
+        def run(self):
+            raise RuntimeError("still broken")
+
+    with pytest.raises(RuntimeError, match="still broken"):
+        finish_pending_load(Stuck())
+    assert "drop-pending-packages" in capsys.readouterr().out
+
+
+def test_a_field_type_change_stays_visible_in_the_label_views(tmp_path, monkeypatch):
+    """dlt puts the new type in `field_1__v_text`. The view must read it, and one built
+    before the change must count as drift although its column names are the same."""
+    db_path, app_id = tmp_path / "w.duckdb", "cli-variant-1"
+    refresh = ["refresh-views", "--app-id", app_id, "--db-path", str(db_path), "--yes"]
+
+    _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": 5}], field_type="number")
+    assert runner.invoke(cli, refresh).exit_code == 0
+
+    synced = _run_pipeline(monkeypatch, db_path, app_id, [{"id": "1", "field_1": "five"}])
+    assert "Label drift" in synced.output
+    assert "Rebuilt 2 views" in runner.invoke(cli, refresh).output
+    assert "Already up to date" in runner.invoke(cli, refresh).output
+
+    import knack_elt.cli as cli_module
+    schema = f"{cli_module.stable_app_identifier(app_id)}_labels"
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(f'select "Name" from "{schema}"."Customers"').fetchall() == [("five",)]
+        assert con.execute(f'select "Name" from "{schema}"."Customers_history" '
+                           f"order by valid_from").fetchall() == [("5",), ("five",)]

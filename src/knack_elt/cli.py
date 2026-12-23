@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import dlt
+import duckdb
 import typer
 from knack_sleuth import load_app_metadata
 from rich.console import Console
@@ -102,6 +103,23 @@ def validate_warehouse_name(name: str) -> str | None:
     return None
 
 
+def _warehouse_belongs_to(path: Path, name: str, app_id: str) -> bool:
+    """Whether the warehouse file at `path` was synced from `app_id`.
+
+    Unknown counts as no: warehouses last synced before the catalog recorded an app
+    id, files locked by another process, and files that are not warehouses at all.
+    """
+    try:
+        with duckdb.connect(str(path), read_only=True) as con:
+            return con.execute(
+                f'SELECT 1 FROM "{path.stem}"."{name}"._kn_object_catalog '
+                f"WHERE app_id = ? LIMIT 1",
+                [app_id],
+            ).fetchone() is not None
+    except duckdb.Error:
+        return False
+
+
 def warn_on_sibling_warehouse(app_id: str, name: str | None, directory: Path) -> str | None:
     """A warning when this app's *other* naming also has a warehouse on disk.
 
@@ -113,13 +131,20 @@ def warn_on_sibling_warehouse(app_id: str, name: str | None, directory: Path) ->
     if name is not None and name != derived:
         sibling, label = derived, "derived from the app id"
     elif name is None:
-        candidates = [
-            path for path in directory.glob("knack_*_data.duckdb")
-            if not _DERIVED_SHAPE.match(path.name[len("knack_"):-len("_data.duckdb")])
-        ]
-        if not candidates:
+        # The directory is shared by every app, so a named file only matters if this
+        # app was synced into it.
+        sibling_path = None
+        for path in sorted(directory.glob("knack_*_data.duckdb")):
+            found = path.name[len("knack_"):-len("_data.duckdb")]
+            if (
+                _WAREHOUSE_NAME.match(found)
+                and not _DERIVED_SHAPE.match(found)
+                and _warehouse_belongs_to(path, found, app_id)
+            ):
+                sibling_path = path
+                break
+        if sibling_path is None:
             return None
-        sibling_path = candidates[0]
         return (
             f"a named warehouse also exists at {sibling_path}. This run uses the "
             f"derived name {derived!r}; if this app usually runs with --name (or "
@@ -156,7 +181,6 @@ def resolve_destination(app_id: str, destination: str, db_path: Path | None,
 
     if destination == "local":
         local_db_path = (db_path or default_db_dir() / f"{dest_db_name}.duckdb").resolve()
-        local_db_path.parent.mkdir(parents=True, exist_ok=True)
         dlt_destination = dlt.destinations.duckdb(str(local_db_path))
         destination_label = str(local_db_path)
     else:
@@ -219,10 +243,38 @@ def _report_label_drift(pipeline) -> None:
         logging.getLogger(__name__).warning(f"Could not check label drift: {e}")
 
 
-def schema_catalog_rows(kn_app):
-    """Current human-readable labels for the stable physical object/field keys."""
+def finish_pending_load(pipeline) -> None:
+    """Load whatever an earlier, failed run left behind.
+
+    dlt's `run(data)` loads leftover packages and then returns without extracting
+    `data`, so a single failed load would make the next sync exit 0 having synced
+    nothing. Finishing them first leaves the real run with nothing in its way. If they
+    still cannot load this raises, which is right: every later run would hit them too.
+    """
+    if not pipeline.has_pending_data:
+        return
+    console.print(
+        "[bold yellow]Note:[/bold yellow] an earlier run did not finish loading. "
+        "Completing it before this sync."
+    )
+    try:
+        pipeline.run()
+    except Exception:
+        console.print(
+            f"[bold red]Error:[/bold red] the unfinished load failed again, so nothing new "
+            f"was synced. If it can never succeed, discard it with "
+            f"`dlt pipeline {pipeline.pipeline_name} drop-pending-packages` and re-run."
+        )
+        raise
+
+
+def schema_catalog_rows(kn_app, app_id: str):
+    """Current human-readable labels for the stable physical object/field keys.
+
+    `app_id` is how `warn_on_sibling_warehouse` tells whose warehouse a file is.
+    """
     objects = [
-        {"object_id": obj.key, "object_name": obj.name, "table_name": obj.key}
+        {"app_id": app_id, "object_id": obj.key, "object_name": obj.name, "table_name": obj.key}
         for obj in kn_app.objects
     ]
     fields = [
@@ -346,6 +398,7 @@ def run_pipeline(
         destination_label = resolve_destination(final_app_id, destination, db_path, name=final_name)
 
     if destination == "local":
+        local_db_path.parent.mkdir(parents=True, exist_ok=True)
         legacy_path = legacy_db_path(kn_app.slug, local_db_path.parent)
         if legacy_path != local_db_path and legacy_path.exists():
             console.print(
@@ -380,6 +433,8 @@ def run_pipeline(
         destination=dlt_destination,
     )
 
+    finish_pending_load(knack_dlt_pipeline)
+
     client = create_rest_client(app_id=final_app_id, api_key=final_api_key)
     extraction_status = {}
     load_info = knack_dlt_pipeline.run(
@@ -399,7 +454,7 @@ def run_pipeline(
 
     # Physical tables/columns use immutable keys. Keep the current labels beside
     # them so analysts can discover the schema without making labels identifiers.
-    object_catalog, field_catalog = schema_catalog_rows(kn_app)
+    object_catalog, field_catalog = schema_catalog_rows(kn_app, final_app_id)
     if object_catalog:
         knack_dlt_pipeline.run(
             object_catalog, table_name="_kn_object_catalog", write_disposition="replace"
@@ -505,8 +560,16 @@ def refresh_views(
         )
         raise typer.Exit(code=1)
 
-    dlt_destination, _app_identifier, dataset_name, dlt_pipeline_name, _local_db_path, \
+    dlt_destination, _app_identifier, dataset_name, dlt_pipeline_name, local_db_path, \
         destination_label = resolve_destination(final_app_id, destination, db_path, name=final_name)
+
+    # Connecting would create the file, leaving an empty warehouse at a mistyped path.
+    if local_db_path is not None and not local_db_path.exists():
+        console.print(
+            f"[bold red]Error:[/bold red] no warehouse at {local_db_path}. Run "
+            f"`knack-elt run-pipeline` first, or check --db-path and --name."
+        )
+        raise typer.Exit(code=1)
 
     pipeline = dlt.pipeline(
         pipeline_name=dlt_pipeline_name,

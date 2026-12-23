@@ -98,6 +98,8 @@ class ViewSpec:
     history_name: str
     columns: tuple[tuple[str, str], ...]
     omitted_fields: tuple[str, ...]
+    # (field key, its variant columns), only for fields that have any.
+    variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def read_catalogs(sql_client):
@@ -134,6 +136,17 @@ def physical_columns(sql_client, table_name: str) -> set[str]:
         table_name,
     )
     return {name for (name,) in rows}
+
+
+def variant_columns(field_key: str, present: set[str]) -> tuple[str, ...]:
+    """The extra columns dlt made for values that did not fit the field's type.
+
+    When a Knack field changes from a number to text, dlt cannot retype the existing
+    column, so later values land in `field_1__v_text` and `field_1` stays NULL. A view
+    that reads only `field_1` shows those records as blank.
+    """
+    prefix = f"{field_key}__v_"
+    return tuple(sorted(name for name in present if name.startswith(prefix)))
 
 
 def build_view_specs(sql_client, objects, fields_by_object):
@@ -179,6 +192,10 @@ def build_view_specs(sql_client, objects, fields_by_object):
             history_name=base + HISTORY_SUFFIX,
             columns=columns,
             omitted_fields=omitted,
+            variants=tuple(
+                (field_key, found) for field_key, _ in columns
+                if (found := variant_columns(field_key, present))
+            ),
         ))
 
     assert_globally_unique(
@@ -198,6 +215,18 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _column_expression(column: str, variants: tuple[str, ...]) -> str:
+    """A field's value, wherever dlt stored it. A row fills at most one of the columns.
+
+    The columns differ in type by definition, so text is the only common form. Fields
+    without variants keep their native type.
+    """
+    if not variants:
+        return _quote(column)
+    parts = ", ".join(f"CAST({_quote(name)} AS VARCHAR)" for name in (column, *variants))
+    return f"COALESCE({parts})"
+
+
 def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
     """(expression, output column name) for every column a view emits, in order.
 
@@ -206,7 +235,11 @@ def _select_pairs(spec: ViewSpec, history: bool) -> list[tuple[str, str]]:
     Two hand-maintained copies is how "already up to date" starts lying.
     """
     pairs = [(_quote("record_id"), "record_id")]
-    pairs += [(_quote(column), alias) for column, alias in spec.columns]
+    variants = dict(spec.variants)
+    pairs += [
+        (_column_expression(column, variants.get(column, ())), alias)
+        for column, alias in spec.columns
+    ]
     if history:
         pairs += [
             (_quote("_dlt_valid_from"), "valid_from"),
@@ -261,6 +294,17 @@ class LabelViewPlan:
 
     def drops_everything(self) -> bool:
         return bool(self.dropped) and not self.specs
+
+
+def _view_definitions(sql_client, labels_schema: str) -> dict[str, str]:
+    """View name -> DuckDB's stored SQL. Only good for asking whether a column is read;
+    see `view_columns` for why it cannot be compared with generated SQL."""
+    rows = sql_client.execute_sql(
+        "SELECT view_name, sql FROM duckdb_views() "
+        "WHERE database_name = current_database() AND schema_name = %s",
+        labels_schema,
+    ) or []
+    return {name: sql for name, sql in rows}
 
 
 def _existing_views(sql_client, labels_schema):
@@ -326,6 +370,7 @@ def plan_label_views(pipeline) -> LabelViewPlan:
         specs, skipped = build_view_specs(sql_client, objects, fields)
         existing = _existing_views(sql_client, labels_schema)
         existing_columns = view_columns(sql_client, labels_schema)
+        definitions = _view_definitions(sql_client, labels_schema)
 
     target, targeted_spec = {}, {}
     for spec in specs:
@@ -359,6 +404,14 @@ def plan_label_views(pipeline) -> LabelViewPlan:
                     # them cannot collide, but `Name` -> `NAME` is a real edit a
                     # builder made and an analyst will see.
                     changed.append((name, _column_change_reason(have, want)))
+                else:
+                    # A new variant column leaves the view's column list unchanged.
+                    unread = [
+                        column for _, found in spec.variants for column in found
+                        if column not in definitions.get(name, "")
+                    ]
+                    if unread:
+                        changed.append((name, f"does not read {', '.join(unread)} yet"))
             continue
 
         previous = [
